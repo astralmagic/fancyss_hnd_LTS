@@ -477,6 +477,9 @@ proxies:
     server: jp.example.com
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
+    alpn:
+      - h2
+      - http/1.1
     dialer-proxy: "HK-Relay"
   - {name: "US-Flow", type: vmess, server: us.example.com, port: 443, dialer-proxy: "SingleGroup"}
   - {name: "UK-GroupFail", type: vless, server: uk.example.com, port: 443, dialer-proxy: "MultiGroup"}
@@ -487,7 +490,7 @@ proxy-groups:
       - HK-Relay
   - name: "MultiGroup"
     type: url-test
-    proxies: [HK-Relay, JP-Landing]
+    proxies: [DIRECT, HK-Relay]
 """, encoding="utf-8")
 
             parsed_file = tmp_path / "parsed.jsonl"
@@ -666,6 +669,230 @@ assert.equal(bag['ssconf_basic__dialer_proxy_unresolved_1'], '');
 """
         res = subprocess.run(["node", "-e", js_check, str(WEB_ASP_PATH)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+
+class ChainProxyRegressionTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+
+    def run_shell(self, nodes, scripts, body):
+        kv = {"fss_data_schema": "2", "fss_node_order": ",".join(nodes)}
+        for node_id, row in nodes.items():
+            kv["fss_node_" + node_id] = b64_json(dict(row, _id=node_id, _schema=2))
+        harness = make_fake_dbus_harness(self.work / "dbus", kv)
+        sources = [extract_functions(path, names) for path, names in scripts]
+        script = "\n".join([harness, f'. "{NODE_COMMON_PATH}"',
+                            f'DIR="{self.work}"', "TMP2=$DIR", "SUB_STORAGE_SCHEMA=2",
+                            "sub_list_node_ids() { fss_list_node_ids; }", *sources, body])
+        result = subprocess.run(["sh", "-ec", script], text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_single_source_fast_sync_binds_pending_node_before_cache_refresh(self):
+        nodes = {"1": {"type": "4", "name": "Exit", "_profile_id": "A",
+                       "_clash_dialer_proxy_raw": "Relay", "_dialer_proxy_name": "Relay"},
+                 "2": {"type": "5", "name": "Relay", "_profile_id": "A"}}
+        # The sync-source writer returns with its normalized rows already in DBus.
+        (self.work / "local_1_aaaa.txt").write_text("{}\n")
+        self.run_shell(nodes, [(SUBSCRIBE_PATH, ["sub_try_sync_single_source_fast_path",
+                                                 "sub_after_nodes_written",
+                                                 "sub_bind_clash_dialer_proxies_in_schema2"])], """
+LOCAL_NODES_BAK="$DIR/backup"
+sub_get_single_changed_source_tag() { echo aaaa; }
+sub_find_local_source_file() { echo "$DIR/local_1_aaaa.txt"; }
+get_sub_group_fallback_by_hash() { :; }
+get_group_label_from_file() { echo A; }
+sub_capture_active_nodes() { :; }
+sub_sync_single_source_schema2() { test "$1" = aaaa; }
+sub_schedule_background_sync() { :; }
+sub_run_reference_postwrite_steps() { :; }
+sub_run_cache_postwrite_steps() {
+    test "$(fss_chain_resolve_node_hops 1 | paste -sd, -)" = 1,2 || return 1
+    touch "$DIR/refreshed"
+}
+if fss_chain_resolve_node_hops 1; then exit 1; fi
+sub_try_sync_single_source_fast_path
+test -f "$DIR/refreshed"
+""")
+
+    def test_only_same_source_can_supply_relay(self):
+        nodes = {
+            "1": {"name": "Exit", "_profile_id": "A", "_source_scope": "local"},
+            "2": {"name": "Relay", "_profile_id": "B", "_source_scope": "local"},
+            "3": {"name": "Legacy exit", "_source_scope": "sub-A"},
+            "4": {"name": "Legacy relay", "_source_scope": "sub-B"},
+            "5": {"name": "Allowed", "_profile_id": "B", "_source_scope": "local"},
+        }
+        for node in nodes.values():
+            node["type"] = "4"
+        for i, name in [("1", "Relay"), ("3", "Legacy relay"), ("5", "Relay")]:
+            nodes[i]["_clash_dialer_proxy_raw"] = name
+        self.run_shell(nodes, [(SUBSCRIBE_PATH, ["sub_bind_clash_dialer_proxies_in_schema2"])], """
+sub_bind_clash_dialer_proxies_in_schema2
+for id in 1 3; do
+    fss_node_get_dialer_proxy_meta "$id"
+    test -z "$FSS_NODE_DIALER_PROXY" && test "$FSS_NODE_DIALER_PROXY_UNRESOLVED" = 1 || exit 1
+done
+test "$(fss_chain_resolve_node_hops 5 | paste -sd, -)" = 5,2
+""")
+
+    def test_direct_and_reject_are_group_members(self):
+        groups = ["[Relay]", "[DIRECT, Relay]", "[Relay, REJECT]", "[REJECT]"]
+        proxies = [f"  - {{name: Exit{i}, dialer-proxy: Group{i}}}" for i in range(len(groups))]
+        choices = [f"  - {{name: Group{i}, proxies: {group}}}" for i, group in enumerate(groups)]
+        (self.work / "sub.yaml").write_text("\n".join(["proxies:", *proxies, "proxy-groups:", *choices]))
+        out = self.run_shell({}, [(SUBSCRIBE_PATH, ["sub_extract_clash_dialer_proxy_map"])], """
+sub_extract_clash_dialer_proxy_map "$DIR/sub.yaml" "$DIR/map"
+cat "$DIR/map"
+""")
+        self.assertEqual(out.splitlines(), ["Exit0\tRelay\tproxy", "Exit1\tGroup1\tgroup",
+                                            "Exit2\tGroup2\tgroup", "Exit3\tGroup3\tgroup"])
+
+    def test_conflicting_custom_freedom_tag_rejects_chain_without_publishing(self):
+        cfg = self.work / "xray.json"
+        original = json.dumps({"outbounds": [{"tag": "exit", "protocol": "vless"},
+                                             {"tag": "proxy2", "protocol": "freedom"}]})
+        cfg.write_text(original)
+        (self.work / "2_outbounds.json").write_text('{"tag":"proxy2","protocol":"trojan"}')
+        self.run_shell({"1": {"type": "4", "_dialer_proxy": "2"}, "2": {"type": "5"}},
+                       [(SSCONFIG_PATH, ["apply_xray_chain_proxy_to_config"])], """
+FSS_SHUNT_RUNTIME_DIR=$DIR
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR=$DIR
+fss_require_shunt_lib() { :; }
+fss_shunt_try_prepare_webtest_outbounds() { :; }
+record_chain_bypass_addrs_from_config() { :; }
+if apply_xray_chain_proxy_to_config "$DIR/xray.json" 1; then exit 1; fi
+""")
+        self.assertEqual(cfg.read_text(), original)
+
+    def test_ipv6_exit_can_share_identical_dependencies_only(self):
+        relay = {"tag": "proxy2", "protocol": "trojan"}
+        base = {"outbounds": [relay]}
+        (self.work / "config").write_text(json.dumps(base))
+        (self.work / "deps").write_text(json.dumps([dict(relay, protocol="freedom")]))
+        self.run_shell({}, [(SSCONFIG_PATH, ["append_xray_ipv6_tproxy_inbound"])], """
+ss_basic_mode=2
+ipv6_proxy_runtime_mode() { echo tproxy_v6; }
+get_ipv6_proxy_outbound_mode() { echo node; }
+ipv6_proxy_resolve_node_id() { echo 3; }
+record_chain_bypass_addrs_from_config() { :; }
+prepare_single_node_ipv6_outbound_json() {
+    echo '{"protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"proxy2"}}}' > "$2"
+    cp "$DIR/deps" "$3"
+}
+cp "$DIR/config" "$DIR/original"
+append_xray_ipv6_tproxy_inbound "$DIR/config"
+test "$FSS_IPV6_RUNTIME_MODE" = reject_fw
+cmp "$DIR/original" "$DIR/config"
+jq '.outbounds' "$DIR/original" > "$DIR/deps"
+append_xray_ipv6_tproxy_inbound "$DIR/config"
+""")
+        outbounds = json.loads((self.work / "config").read_text())["outbounds"]
+        self.assertEqual([ob["tag"] for ob in outbounds], ["proxy2", "fss_ipv6_out"])
+        self.assertEqual(outbounds[0], relay)
+
+    def test_metadata_read_failures_stop_preflight_and_config_generation(self):
+        (self.work / "cfg").write_text('{"outbounds":[{"protocol":"vless"}]}')
+        self.run_shell({"1": {"type": "4"}}, [(SSCONFIG_PATH, ["validate_chain_proxy_preflight",
+                                                                 "apply_xray_chain_proxy_to_config"])], """
+ssconf_basic_node=1
+ss_basic_mode=2
+record_chain_bypass_addrs_from_config() { :; }
+validate_chain_proxy_preflight
+apply_xray_chain_proxy_to_config "$DIR/cfg" 1
+fss_v2_get_node_json_by_id() { return 1; }
+if validate_chain_proxy_preflight; then exit 1; fi
+if apply_xray_chain_proxy_to_config "$DIR/cfg" 1; then exit 1; fi
+fss_detect_storage_schema() { return 1; }
+if fss_node_get_dialer_proxy_meta 1; then exit 1; fi
+""")
+
+    def test_preflight_checks_only_active_rules_and_enabled_webrtc_without_touching_runtime(self):
+        nodes = {"1": {"type": "4"}, "2": {"type": "4", "_dialer_proxy": "99"}}
+        self.run_shell(nodes, [(SSCONFIG_PATH, ["validate_chain_proxy_preflight"]),
+                               (SHUNT_PATH, ["fss_shunt_prepare_runtime", "fss_shunt_get_webrtc_proxy_target",
+                                             "fss_shunt_target_is_special", "fss_shunt_target_is_direct",
+                                             "fss_shunt_target_is_reject"])], """
+ss_basic_mode=7
+ssconf_basic_node=1
+FSS_SHUNT_RUNTIME_DIR=$DIR/live
+FSS_SHUNT_RUNTIME_RULE_DIR=$DIR/live/rules
+FSS_SHUNT_RUNTIME_TARGET_FILE=$DIR/live/targets
+FSS_SHUNT_MAX_TARGETS=8
+FSS_SHUNT_MAX_RULES=16
+FSS_SHUNT_DIRECT_TARGET=DIRECT
+FSS_SHUNT_REJECT_TARGET=REJECT
+mkdir -p "$FSS_SHUNT_RUNTIME_DIR"
+echo original > "$FSS_SHUNT_RUNTIME_TARGET_FILE"
+fss_require_shunt_lib() { :; }
+fss_shunt_get_effective_default_target() { echo DIRECT; }
+fss_shunt_rules_enabled() { :; }
+fss_shunt_mode_selected() { :; }
+fss_shunt_runtime_is_fresh() { return 1; }
+fss_shunt_runtime_key() { echo key; }
+fss_shunt_target_is_proxy_node() { fss_node_exists "$1"; }
+fss_shunt_node_supported() { fss_node_exists "$1"; }
+fss_shunt_rules_json() { printf '[{"id":"rule","enabled":"%s","target_node_id":"2"}]' "$enabled"; }
+fss_shunt_materialize_rule_domains() { echo "$domain_count"; }
+fss_shunt_cleanup_runtime() { touch "$DIR/stopped"; }
+fss_shunt_write_rules_mirror() { touch "$DIR/mirrored"; }
+enabled=1
+domain_count=1
+if validate_chain_proxy_preflight; then exit 1; fi
+enabled=0
+validate_chain_proxy_preflight
+enabled=1
+domain_count=0
+validate_chain_proxy_preflight
+ss_basic_block_webrtc=1
+ss_basic_block_webrtc_action=proxy
+ss_basic_block_webrtc_node=2
+if validate_chain_proxy_preflight; then exit 1; fi
+test "$(cat "$FSS_SHUNT_RUNTIME_TARGET_FILE")" = original
+test ! -e "$DIR/stopped" && test ! -e "$DIR/mirrored"
+""")
+
+    def test_single_and_batch_anytls_never_prepare_a_client_for_an_invalid_chain(self):
+        nodes = {"1": {"type": "9", "_dialer_proxy_unresolved": "1"}, "2": {"type": "9"}}
+        self.run_shell(nodes, [(WEBTEST_PATH, ["wt_standalone_node_ready", "test_13_at",
+                                               "test_nodes", "single_test_node"])], """
+detect_perf() { :; }
+wt_init_reserved_ports() { :; }
+wt_prepare_node_cache() { :; }
+wt_ensure_node_direct_dns_ready() { :; }
+wt_set_batch_state_from_file() { :; }
+wt_prepare_protocol_targets_workspace() { mkdir -p "$3"; }
+wt_mark_failed_result() { echo "$1" >> "$DIR/rejected"; }
+wt_node_get() { echo 9; }
+wt_node_get_plain() {
+    echo "$2" >> "$DIR/credentials-read"
+    echo test
+}
+wt_get_reserved_port() { echo 10020; }
+wt_anytls_hostport() { echo localhost:443; }
+wt_shell_quote() { echo "$1"; }
+wt_write_pid_hook_scripts() { :; }
+wt_append_protocol_target_row() { echo "$3" >> "$1"; }
+wt_try_webtest_tool_targets_batch() { cat "$1" >> "$DIR/dispatched"; }
+wt_append_webtest_line() { :; }
+update_single_backup() { :; }
+single_test_node 1 1
+test "$(cat "$DIR/rejected")" = 1
+test ! -e "$DIR/credentials-read"
+test ! -e "$DIR/dispatched"
+WT_GROUP_ORDER_PREPARED=1
+WT_PREVIEW_READY=1
+dbus set ss_basic_row=1
+fss_get_current_node_id() { echo 1; }
+printf '1\n2\n' > "$TMP2/wt_1_09.txt"
+echo "$TMP2/wt_1_09.txt" > "$TMP2/nodes_file_name.txt"
+test_nodes
+test "$(sort -u "$DIR/credentials-read")" = 2
+test "$(cat "$DIR/dispatched")" = 2
+test "$(wc -l < "$DIR/rejected" | tr -d ' ')" = 2
+""")
 
 
 if __name__ == "__main__":

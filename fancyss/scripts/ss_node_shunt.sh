@@ -1164,7 +1164,7 @@ fss_shunt_materialize_rule_domains() {
 			count++
 		}
 	'
-	custom_tmp="${FSS_SHUNT_RUNTIME_DIR}/custom_${$}_$$.txt"
+	custom_tmp="${proxy_file}.custom.$$"
 	printf '%s\n' "${text}" > "${custom_tmp}"
 	sh "${KSROOT}/scripts/ss_parse_ip_geoip.sh" "${custom_tmp}" "${ip_file}" "${geoip_file}" >/dev/null 2>&1 || true
 	rm -f "${custom_tmp}" >/dev/null 2>&1
@@ -1243,6 +1243,8 @@ fss_shunt_resolve_proxy_domain_file() {
 }
 
 fss_shunt_prepare_runtime() {
+	local action="${1:-prepare}"
+	local rule_dir="${FSS_SHUNT_RUNTIME_RULE_DIR}"
 	local json=""
 	local jq_bin=""
 	local tmp_dir=""
@@ -1266,21 +1268,25 @@ fss_shunt_prepare_runtime() {
 	fss_shunt_mode_selected || return 0
 	fss_shunt_rules_enabled || return 0
 	runtime_key="$(fss_shunt_runtime_key)"
-	if [ "${FSS_SHUNT_RUNTIME_READY}" = "1" ] && [ "${FSS_SHUNT_RUNTIME_READY_KEY}" = "${runtime_key}" ]; then
-		return 0
-	fi
-	if fss_shunt_runtime_is_fresh; then
+	if { [ "${FSS_SHUNT_RUNTIME_READY}" = "1" ] && [ "${FSS_SHUNT_RUNTIME_READY_KEY}" = "${runtime_key}" ]; } || fss_shunt_runtime_is_fresh; then
 		FSS_SHUNT_RUNTIME_READY="1"
 		FSS_SHUNT_RUNTIME_READY_KEY="${runtime_key}"
+		if [ "${action}" = "list_targets" ] && [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
+			cat "${FSS_SHUNT_RUNTIME_TARGET_FILE}" || return 1
+		fi
 		return 0
 	fi
-	fss_shunt_cleanup_runtime
-	json="$(fss_shunt_rules_json)"
-	fss_shunt_write_rules_mirror "${json}" >/dev/null 2>&1 || true
-	jq_bin="$(fss_pick_jq_bin)"
-	[ -n "${jq_bin}" ] || return 1
-	mkdir -p "${FSS_SHUNT_RUNTIME_RULE_DIR}" >/dev/null 2>&1 || return 1
+	json="$(fss_shunt_rules_json)" || return 1
+	jq_bin="$(fss_pick_jq_bin)" || return 1
 	tmp_dir="$(fss_mktemp_dir fss_shunt)" || return 1
+	if [ "${action}" = "list_targets" ]; then
+		# Preflight must not stop active helpers or overwrite their runtime files.
+		rule_dir="${tmp_dir}/rules"
+	else
+		fss_shunt_cleanup_runtime
+		fss_shunt_write_rules_mirror "${json}" >/dev/null 2>&1 || true
+	fi
+	mkdir -p "${rule_dir}" || { rm -rf "${tmp_dir}"; return 1; }
 	active_tmp="${tmp_dir}/active.tsv"
 	proxy_tmp="${tmp_dir}/proxy.txt"
 	targets_tmp="${tmp_dir}/targets.txt"
@@ -1288,7 +1294,7 @@ fss_shunt_prepare_runtime() {
 	: > "${proxy_tmp}"
 	: > "${targets_tmp}"
 
-	printf '%s' "${json}" | "${jq_bin}" -r '.[]? | select((.enabled // 1 | tostring) != "0") | "\(.id // "" | tostring)\u001f\(.source // "builtin" | tostring)\u001f\(.preset // "" | tostring)\u001f\(.custom_b64 // "" | tostring)\u001f\(.target_node_id // "" | tostring)\u001f\(.remark // "" | tostring)"' 2>/dev/null > "${tmp_dir}/rules.txt"
+	printf '%s' "${json}" | "${jq_bin}" -r '.[]? | select((.enabled // 1 | tostring) != "0") | "\(.id // "" | tostring)\u001f\(.source // "builtin" | tostring)\u001f\(.preset // "" | tostring)\u001f\(.custom_b64 // "" | tostring)\u001f\(.target_node_id // "" | tostring)\u001f\(.remark // "" | tostring)"' 2>/dev/null > "${tmp_dir}/rules.txt" || { rm -rf "${tmp_dir}"; return 1; }
 
 	while IFS="${sep}" read -r rule_id source_type preset custom_b64 target_id remark
 	do
@@ -1304,9 +1310,9 @@ fss_shunt_prepare_runtime() {
 		if ! fss_shunt_target_is_special "${target_id}"; then
 			fss_shunt_target_is_proxy_node "${target_id}" || continue
 		fi
-		domain_file="${FSS_SHUNT_RUNTIME_RULE_DIR}/${rule_id}.domains"
-		ip_file="${FSS_SHUNT_RUNTIME_RULE_DIR}/${rule_id}.ips"
-		geoip_file="${FSS_SHUNT_RUNTIME_RULE_DIR}/${rule_id}.geoips"
+		domain_file="${rule_dir}/${rule_id}.domains"
+		ip_file="${rule_dir}/${rule_id}.ips"
+		geoip_file="${rule_dir}/${rule_id}.geoips"
 		local rule_proxy_tmp="${tmp_dir}/rule_proxy.txt"
 		rm -f "${domain_file}" "${ip_file}" "${geoip_file}" "${rule_proxy_tmp}" >/dev/null 2>&1
 		count="$(fss_shunt_materialize_rule_domains "${source_type}" "${preset}" "${custom_b64}" "${domain_file}" "${rule_proxy_tmp}" 2>/dev/null)"
@@ -1348,6 +1354,11 @@ fss_shunt_prepare_runtime() {
 		awk -F '|' 'NR==FNR {keep[$1]=1; next} { t = toupper($2) } keep[$2] || t == "DIRECT" || t == "REJECT"' "${targets_tmp}" "${active_tmp}" > "${active_tmp}.keep"
 		mv -f "${active_tmp}.keep" "${active_tmp}"
 		rebuild_runtime_lists=1
+	fi
+	if [ "${action}" = "list_targets" ]; then
+		cat "${targets_tmp}" || { rm -rf "${tmp_dir}"; return 1; }
+		rm -rf "${tmp_dir}"
+		return 0
 	fi
 	if [ "${rebuild_runtime_lists}" = "1" ]; then
 		fss_shunt_rebuild_proxy_domains "${active_tmp}" "${proxy_tmp}"
@@ -2202,7 +2213,6 @@ fss_shunt_postprocess_chain_outbounds() {
 	local runtime_out=""
 	local runtime_extra=""
 	local cache_extra=""
-	local hops=""
 	local first_hop=""
 	local dp_tag=""
 	local node_type=""
@@ -2211,7 +2221,6 @@ fss_shunt_postprocess_chain_outbounds() {
 	local tmp_copy=""
 
 	[ -f "${ids_file}" ] || return 1
-	type fss_node_needs_chain_processing >/dev/null 2>&1 || return 0
 	while IFS= read -r node_id
 	do
 		[ -n "${node_id}" ] || continue
@@ -2219,23 +2228,12 @@ fss_shunt_postprocess_chain_outbounds() {
 		runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
 		cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
 		rm -f "${runtime_extra}" >/dev/null 2>&1
-		if ! fss_node_needs_chain_processing "${node_id}"; then
-			if [ -s "${cache_extra}" ]; then
-				ln -sf "${cache_extra}" "${runtime_extra}" >/dev/null 2>&1 || cp -f "${cache_extra}" "${runtime_extra}" >/dev/null 2>&1
-			fi
-			continue
+		if ! fss_chain_resolve_node_hops "${node_id}" >/dev/null; then
+			fss_shunt_log "❌节点 #${node_id} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
+			return 1
 		fi
-
-		dp_tag=""
-		fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 1
-		if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
-			if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
-				fss_shunt_log "❌节点 #${node_id} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
-				return 1
-			fi
-			first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
-			[ -n "${first_hop}" ] && dp_tag="proxy${first_hop}"
-		fi
+		first_hop="$(printf '%s\n' "${FSS_CHAIN_RESOLVED_HOPS}" | sed -n '2p')"
+		dp_tag="${first_hop:+proxy${first_hop}}"
 
 		if fss_node_has_custom_multi_outbounds "${node_id}"; then
 			node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || return 1
@@ -2264,6 +2262,8 @@ fss_shunt_postprocess_chain_outbounds() {
 				fss_shunt_log "❌节点 #${node_id} 注入前置代理 ${dp_tag} 失败。"
 				return 1
 			fi
+		elif [ -s "${cache_extra}" ]; then
+			ln -sf "${cache_extra}" "${runtime_extra}" || cp -f "${cache_extra}" "${runtime_extra}" || return 1
 		fi
 	done < "${ids_file}"
 	return 0

@@ -2115,8 +2115,7 @@ function rollback_shunt_node_selection(prevNodeId) {
 		return;
 	}
 	E("ssconf_basic_node").value = rollbackId;
-	var obj = ssconf_node2obj(rollbackId);
-	conf2obj(obj);
+	fill_main_panel_node(rollbackId);
 	verifyFields();
 	refresh_basic_method_width();
 	refresh_basic_input_width();
@@ -6992,13 +6991,6 @@ function init_global_form_options(obj) {
 		E("ss_basic_block_webrtc_ipv6").checked = true;
 	}
 	refresh_webrtc_node_options(obj["ss_basic_block_webrtc_node"] || "");
-	if (typeof refresh_dialer_proxy_select == "function") {
-		var curSelNodeId = String(obj["ssconf_basic_node"] || (E("ssconf_basic_node") ? E("ssconf_basic_node").value : "") || "");
-		var curRawNode = curSelNodeId ? (typeof get_fss_raw_node == "function" ? get_fss_raw_node(curSelNodeId) : (typeof confs != "undefined" ? confs[curSelNodeId] : null)) : null;
-		var curDialerVal = typeof obj["ss_basic_dialer_proxy"] != "undefined" ? String(obj["ss_basic_dialer_proxy"] || "") : (curRawNode ? String(curRawNode["_dialer_proxy"] || "") : "");
-		var curUnresolvedName = (curRawNode && curRawNode["_dialer_proxy_unresolved"] == "1") ? String(curRawNode["_dialer_proxy_name"] || "") : "";
-		refresh_dialer_proxy_select("ss_basic_dialer_proxy", curSelNodeId, curDialerVal, curUnresolvedName);
-	}
 }
 function ssconf_node2obj(node_sel) {
 	var obj_node = {};
@@ -7013,13 +7005,17 @@ function ssconf_node2obj(node_sel) {
 		var value = schema2 ? conf[field] : db_ss["ssconf_basic_" + field + "_" + node_sel];
 		obj_node["ss_basic_" + field] = value || (is_node_bool_field(field) ? "0" : "");
 	}
-	var rawNode = (schema2 && typeof get_fss_raw_node == "function") ? (get_fss_raw_node(node_sel) || conf) : conf;
-	obj_node["ss_basic_dialer_proxy"] = rawNode && rawNode["_dialer_proxy"] ? String(rawNode["_dialer_proxy"]) : "";
 	if (forceShuntMode) {
 		obj_node["ss_basic_mode"] = "7";
 	}
 	obj_node["ssconf_basic_node"] = node_sel;
 	return obj_node;
+}
+function fill_main_panel_node(nodeId) {
+	conf2obj(ssconf_node2obj(nodeId));
+	mainPanelNodeId = nodeId;
+	var meta = get_node_dialer_raw_meta(nodeId);
+	refresh_dialer_proxy_select("ss_basic_dialer_proxy", nodeId, meta.dialer, meta.unresolved ? (meta.name || "未知") : "");
 }
 function ss_node_sel() {
 	var node_sel = resolve_node_id(E("ssconf_basic_node").value);
@@ -7029,9 +7025,7 @@ function ss_node_sel() {
 		return;
 	}
 	E("ssconf_basic_node").value = node_sel;
-	var obj = ssconf_node2obj(node_sel);
-	conf2obj(obj);
-	mainPanelNodeId = node_sel;
+	fill_main_panel_node(node_sel);
 	verifyFields();
 	refresh_basic_method_width();
 	refresh_basic_input_width();
@@ -9389,7 +9383,7 @@ function get_node_dialer_raw_meta(nodeId) {
 		dialer: raw["_dialer_proxy"] ? String(raw["_dialer_proxy"]) : "",
 		identity: raw["_dialer_proxy_identity"] ? String(raw["_dialer_proxy_identity"]) : "",
 		name: raw["_dialer_proxy_name"] ? String(raw["_dialer_proxy_name"]) : "",
-		unresolved: String(raw["_dialer_proxy_unresolved"] || "") == "1"
+		unresolved: !!raw["_clash_dialer_proxy_raw"] || String(raw["_dialer_proxy_unresolved"] || "") == "1"
 	};
 }
 function node_has_custom_multi_outbounds(nodeId) {
@@ -9500,7 +9494,7 @@ function refresh_dialer_proxy_select(selectId, excludeNodeId, preferredValue, un
 		}
 		addOpt(String(item.id), String(item.label));
 	}
-	if (unresolvedName && currentVal === "") {
+	if (unresolvedName) {
 		addOpt("__unresolved__", "⚠️ 前置代理「" + unresolvedName + "」已失效（请重选）");
 		currentVal = "__unresolved__";
 	} else if (!found && currentVal !== "") {
@@ -9515,6 +9509,8 @@ function apply_dialer_proxy_to_node_bag(bag, nodeId, dialerId) {
 	if (!id || dp === "__unresolved__") {
 		return;
 	}
+	bag[p + "__clash_dialer_proxy_raw_" + id] = "";
+	bag[p + "__clash_dialer_proxy_kind_" + id] = "";
 	if (dp) {
 		var targetName = (typeof confs != "undefined" && confs[dp] && confs[dp]["name"]) ? String(confs[dp]["name"]) : "";
 		var targetIdent = (typeof get_node_identity == "function") ? (get_node_identity(dp) || "") : "";
@@ -10355,7 +10351,7 @@ function edit_conf_table(o) {
 	}
 	if (typeof refresh_dialer_proxy_select == "function") {
 		var editDialerMeta = get_node_dialer_raw_meta(id);
-		refresh_dialer_proxy_select("ss_node_table_dialer_proxy", id, editDialerMeta.dialer, editDialerMeta.unresolved ? editDialerMeta.name : "");
+		refresh_dialer_proxy_select("ss_node_table_dialer_proxy", id, editDialerMeta.dialer, editDialerMeta.unresolved ? (editDialerMeta.name || "未知") : "");
 	}
 	E("cancel_Btn").style.display = "";
 	E("add_node").style.display = "none";
@@ -10828,7 +10824,7 @@ function generate_node_info() {
 			obj["type"] = db_ss["ssconf_basic_type_" + idx];
 		}
 		//这些值统一处理
-		var params = ["group", "name", "port", "method", "password", "mode", "ss_obfs", "ss_obfs_host", "rss_protocol", "rss_protocol_param", "rss_obfs", "rss_obfs_param", "v2ray_uuid", "v2ray_alterid", "v2ray_security", "v2ray_network", "v2ray_headtype_tcp", "v2ray_headtype_kcp", "v2ray_kcp_seed", "v2ray_headtype_quic", "v2ray_grpc_mode", "v2ray_grpc_authority", "v2ray_network_path", "v2ray_network_host", "v2ray_network_security", "v2ray_network_security_sni", "v2ray_mux_concurrency", "v2ray_json", "v2ray_use_json", "xray_uuid", "xray_encryption", "xray_flow", "xray_network", "xray_headtype_tcp", "xray_headtype_kcp", "xray_kcp_seed", "xray_headtype_quic", "xray_grpc_mode", "xray_grpc_authority", "xray_xhttp_mode", "xray_network_path", "xray_network_host", "xray_network_security", "xray_network_security_sni", "xray_pcs", "xray_vcn", "xray_fingerprint", "xray_publickey", "xray_shortid", "xray_spiderx", "xray_show", "xray_json", "tuic_json", "xray_use_json", "trojan_ai", "trojan_uuid", "trojan_sni", "trojan_pcs", "trojan_vcn", "trojan_tfo", "naive_prot", "naive_server", "naive_port", "naive_user", "naive_pass", "hy2_server", "hy2_port", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg", "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_ai"];
+		var params = ["group", "name", "port", "method", "password", "mode", "ss_obfs", "ss_obfs_host", "rss_protocol", "rss_protocol_param", "rss_obfs", "rss_obfs_param", "v2ray_uuid", "v2ray_alterid", "v2ray_security", "v2ray_network", "v2ray_headtype_tcp", "v2ray_headtype_kcp", "v2ray_kcp_seed", "v2ray_headtype_quic", "v2ray_grpc_mode", "v2ray_grpc_authority", "v2ray_network_path", "v2ray_network_host", "v2ray_network_security", "v2ray_network_security_sni", "v2ray_mux_concurrency", "v2ray_json", "v2ray_use_json", "xray_uuid", "xray_encryption", "xray_flow", "xray_network", "xray_headtype_tcp", "xray_headtype_kcp", "xray_kcp_seed", "xray_headtype_quic", "xray_grpc_mode", "xray_grpc_authority", "xray_xhttp_mode", "xray_network_path", "xray_network_host", "xray_network_security", "xray_network_security_sni", "xray_pcs", "xray_vcn", "xray_fingerprint", "xray_publickey", "xray_shortid", "xray_spiderx", "xray_show", "xray_json", "tuic_json", "xray_use_json", "trojan_ai", "trojan_uuid", "trojan_sni", "trojan_pcs", "trojan_vcn", "trojan_tfo", "naive_prot", "naive_server", "naive_port", "naive_user", "naive_pass", "hy2_server", "hy2_port", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg", "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_ai", "_dialer_proxy", "_dialer_proxy_name", "_dialer_proxy_identity", "_dialer_proxy_unresolved", "_clash_dialer_proxy_raw"];
 		for (var i = 0; i < params.length; i++) {
 			var ofield = p + "_" + params[i] + "_" + idx;
 			if (typeof db_ss[ofield] == "undefined") {

@@ -4904,6 +4904,7 @@ fss_node_is_xray_chain_supported() {
 
 fss_node_get_dialer_proxy_meta() {
 	local node_id="$1"
+	local schema=""
 	local node_json=""
 	local jq_bin=""
 	local sep=""
@@ -4915,7 +4916,8 @@ fss_node_get_dialer_proxy_meta() {
 	FSS_NODE_DIALER_PROXY_UNRESOLVED=""
 
 	[ -n "${node_id}" ] || return 1
-	if [ "$(fss_detect_storage_schema)" = "2" ]; then
+	schema="$(fss_detect_storage_schema)" || return 1
+	if [ "${schema}" = "2" ]; then
 		node_json="$(fss_v2_get_node_json_by_id "${node_id}" 2>/dev/null)" || return 1
 		[ -n "${node_json}" ] || return 1
 		jq_bin="$(fss_pick_jq_bin)" || return 1
@@ -4924,16 +4926,16 @@ fss_node_get_dialer_proxy_meta() {
 			(._dialer_proxy // "" | tostring),
 			(._dialer_proxy_identity // "" | tostring),
 			(._dialer_proxy_name // "" | tostring),
-			(._dialer_proxy_unresolved // "" | tostring)
+			(if (._clash_dialer_proxy_raw // "") != "" then "1" else (._dialer_proxy_unresolved // "" | tostring) end)
 		] | join("\u001f")' 2>/dev/null)" || return 1
 		IFS="${sep}" read -r FSS_NODE_DIALER_PROXY FSS_NODE_DIALER_PROXY_IDENTITY FSS_NODE_DIALER_PROXY_NAME FSS_NODE_DIALER_PROXY_UNRESOLVED <<-EOF
 ${packed}
 EOF
 	else
-		FSS_NODE_DIALER_PROXY="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy" 2>/dev/null)" || FSS_NODE_DIALER_PROXY=""
-		FSS_NODE_DIALER_PROXY_IDENTITY="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_identity" 2>/dev/null)" || FSS_NODE_DIALER_PROXY_IDENTITY=""
-		FSS_NODE_DIALER_PROXY_NAME="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_name" 2>/dev/null)" || FSS_NODE_DIALER_PROXY_NAME=""
-		FSS_NODE_DIALER_PROXY_UNRESOLVED="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_unresolved" 2>/dev/null)" || FSS_NODE_DIALER_PROXY_UNRESOLVED=""
+		FSS_NODE_DIALER_PROXY="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy" 2>/dev/null)" || return 1
+		FSS_NODE_DIALER_PROXY_IDENTITY="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_identity" 2>/dev/null)" || return 1
+		FSS_NODE_DIALER_PROXY_NAME="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_name" 2>/dev/null)" || return 1
+		FSS_NODE_DIALER_PROXY_UNRESOLVED="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_unresolved" 2>/dev/null)" || return 1
 	fi
 	return 0
 }

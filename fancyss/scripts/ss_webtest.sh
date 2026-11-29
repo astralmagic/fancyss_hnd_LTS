@@ -3421,6 +3421,18 @@ test_xray_group(){
 	return 0
 }
 
+# Standalone clients cannot apply a dialerProxy. Both single and batch tests
+# build their client targets here, before starting a helper or resolving its host.
+wt_standalone_node_ready() {
+	local node_id="$1"
+	if fss_node_get_dialer_proxy_meta "${node_id}" &&
+		[ -z "${FSS_NODE_DIALER_PROXY}" ] && [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" != "1" ]; then
+		return 0
+	fi
+	wt_mark_failed_result "${node_id}"
+	return 1
+}
+
 test_07_sr(){
 	local file=$1
 	local mark=$2
@@ -3459,6 +3471,7 @@ test_07_sr(){
 	while read -r nu
 	do
 		[ -n "${nu}" ] || continue
+		wt_standalone_node_ready "${nu}" || continue
 		_server_ip=$(_get_server_ip "$(wt_node_get server ${nu})")
 		if [ -z "${_server_ip}" ];then
 			_server_ip=$(wt_node_get server ${nu})
@@ -3539,6 +3552,7 @@ test_11_nv(){
 	while read -r nu
 	do
 		[ -n "${nu}" ] || continue
+		wt_standalone_node_ready "${nu}" || continue
 		socks5_port=$(wt_get_reserved_port)
 		[ -n "${socks5_port}" ] || {
 			echo -en "${nu}>failed\n" >>${TMP2}/results/${nu}.txt
@@ -3610,6 +3624,7 @@ test_12_tc(){
 	while read -r nu
 	do
 		[ -n "${nu}" ] || continue
+		wt_standalone_node_ready "${nu}" || continue
 		socks5_port=$(wt_get_reserved_port)
 		[ -n "${socks5_port}" ] || {
 			echo -en "${nu}>failed\n" >>${TMP2}/results/${nu}.txt
@@ -3681,6 +3696,7 @@ test_13_at(){
 	while read -r nu
 	do
 		[ -n "${nu}" ] || continue
+		wt_standalone_node_ready "${nu}" || continue
 		anytls_server=$(wt_node_get_plain anytls_server "${nu}")
 		anytls_port=$(wt_node_get_plain anytls_port "${nu}")
 		anytls_pass=$(wt_node_get_plain anytls_pass "${nu}")

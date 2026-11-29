@@ -4060,36 +4060,33 @@ EOF
 
 validate_chain_proxy_preflight() {
 	local cur_id="${ssconf_basic_node:-}"
-	local hops=""
-	local default_target=""
+	local default_target="" webrtc_target="" rule_targets="" target="" checked=" "
 
-	[ -n "${cur_id}" ] || cur_id="$(fss_get_current_node_id 2>/dev/null)" || cur_id=""
-	[ -n "${cur_id}" ] || return 0
-	type fss_chain_resolve_node_hops >/dev/null 2>&1 || return 0
-
-	if [ "${ss_basic_mode}" = "7" ]; then
-		if ! fss_chain_resolve_node_hops "${cur_id}" >/dev/null 2>&1; then
-			echo_date "❌链式代理启动前校验失败（当前主节点 #${cur_id}）：${FSS_CHAIN_ERROR_REASON}"
+	[ -n "${cur_id}" ] || cur_id="$(fss_get_current_node_id)" || return 1
+	if ! fss_chain_resolve_node_hops "${cur_id}" >/dev/null; then
+		echo_date "❌节点 #${cur_id} 链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
+		return 1
+	fi
+	[ "${ss_basic_mode}" = "7" ] || return 0
+	fss_require_shunt_lib || return 1
+	rule_targets="$(fss_shunt_prepare_runtime list_targets)" || return 1
+	default_target="$(fss_shunt_get_effective_default_target)" || return 1
+	webrtc_target="$(fss_shunt_get_webrtc_proxy_target)" || return 1
+	checked=" ${cur_id} "
+	while IFS= read -r target; do
+		[ -n "${target}" ] || continue
+		case "${checked}" in *" ${target} "*) continue ;; esac
+		checked="${checked}${target} "
+		fss_shunt_target_is_special "${target}" && continue
+		if ! fss_chain_resolve_node_hops "${target}" >/dev/null; then
+			echo_date "❌分流节点 #${target} 链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
 			return 1
 		fi
-		fss_require_shunt_lib >/dev/null 2>&1 || return 0
-		default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)" || default_target=""
-		if [ -n "${default_target}" ] && ! fss_shunt_target_is_special "${default_target}" && [ "${default_target}" != "${cur_id}" ]; then
-			if ! fss_chain_resolve_node_hops "${default_target}" >/dev/null 2>&1; then
-				echo_date "❌链式代理启动前校验失败（分流兜底节点 #${default_target}）：${FSS_CHAIN_ERROR_REASON}"
-				return 1
-			fi
-		fi
-		return 0
-	fi
-
-	fss_node_get_dialer_proxy_meta "${cur_id}" >/dev/null 2>&1 || return 0
-	if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
-		if ! hops="$(fss_chain_resolve_node_hops "${cur_id}" 2>/dev/null)"; then
-			echo_date "❌链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
-			return 1
-		fi
-	fi
+	done <<-EOF
+${default_target}
+${webrtc_target}
+${rule_targets}
+EOF
 	return 0
 }
 
@@ -4107,21 +4104,13 @@ apply_xray_chain_proxy_to_config() {
 	local chain_label=""
 
 	[ -s "${config_file}" ] || return 1
-	[ -n "${node_id}" ] || node_id="$(fss_get_current_node_id 2>/dev/null)" || node_id=""
-	record_chain_bypass_addrs_from_config "${config_file}"
-	[ -n "${node_id}" ] || return 0
-	type fss_node_get_dialer_proxy_meta >/dev/null 2>&1 || return 0
-
-	fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 0
-	if [ -z "${FSS_NODE_DIALER_PROXY}" ] && [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" != "1" ]; then
-		return 0
-	fi
-
-	if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
+	[ -n "${node_id}" ] || node_id="$(fss_get_current_node_id)" || return 1
+	if ! fss_chain_resolve_node_hops "${node_id}" >/dev/null; then
 		echo_date "❌链式代理配置失败：${FSS_CHAIN_ERROR_REASON}"
 		return 1
 	fi
-
+	hops="${FSS_CHAIN_RESOLVED_HOPS}"
+	record_chain_bypass_addrs_from_config "${config_file}"
 	first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
 	[ -n "${first_hop}" ] || return 0
 
@@ -4183,21 +4172,17 @@ apply_xray_chain_proxy_to_config() {
 			end;
 		(.outbounds // []) as $base
 		| ($base | map(attach_dp(.; $dp))) as $patched_base
-		| ($patched_base | map(.tag // empty) | map({key: ., value: true}) | from_entries) as $base_tags
-		| (reduce ($deps[0] // [])[] as $d ({"seen": $base_tags, "items": []};
-			($d.tag // "") as $t
-			| if $t != "" and .seen[$t] then .
-			  else .seen[$t] = true | .items += [$d]
-			  end
-		  )).items as $dedup_deps
-		| .outbounds = ($patched_base + $dedup_deps)
+		| ($patched_base + $deps[0]) as $all
+		| ($all | map(.tag // empty) | map(select(length > 0))) as $tags
+		| if ($tags | unique | length) != ($tags | length) then error("duplicate outbound tag")
+		  else .outbounds = $all end
 	' "${config_file}" > "${tmp_file}" 2>/dev/null; then
 		rm -f "${tmp_file}" "${extra_arr_file}" >/dev/null 2>&1
-		echo_date "❌链式代理配置失败：合并前置代理出站到 Xray 配置时出错。"
+		echo_date "❌链式代理配置失败：合并前置代理出站失败，请检查自定义出站与前置节点的 tag 是否重名。"
 		return 1
 	fi
 	rm -f "${extra_arr_file}" >/dev/null 2>&1
-	mv -f "${tmp_file}" "${config_file}"
+	mv -f "${tmp_file}" "${config_file}" || return 1
 	record_chain_bypass_addrs_from_config "${config_file}"
 	chain_label="$(fss_chain_format_path_label "${node_id}" 2>/dev/null)" || chain_label="#${node_id} -> #${first_hop}"
 	echo_date "🔗已注入链式代理出站：${chain_label}"
@@ -4301,11 +4286,12 @@ append_xray_ipv6_tproxy_inbound() {
 				($v6ob[0] + {"tag": "fss_ipv6_out"}) as $ob |
 				((.outbounds // []) | map(select(.tag != "fss_ipv6_out"))) as $base_obs |
 				($base_obs + [$ob]) as $with_main |
-				($with_main | map(.tag // empty) | map({key: ., value: true}) | from_entries) as $seen_tags |
+				($with_main | map(select(.tag != null) | {key: .tag, value: .}) | from_entries) as $seen_tags |
 				(reduce ($v6deps[0] // [])[] as $d ({"seen": $seen_tags, "items": []};
 					($d.tag // "") as $t |
-					if $t != "" and .seen[$t] then .
-					else .seen[$t] = true | .items += [$d]
+					if .seen[$t] == $d then .
+					elif .seen[$t] then error("conflicting IPv6 dependency tag")
+					else .seen[$t] = $d | .items += [$d]
 					end
 				)).items as $dedup_deps |
 				.inbounds = ((.inbounds // []) | map(select(.tag != "tproxy-in-v6" and .port != 3334))) + [{

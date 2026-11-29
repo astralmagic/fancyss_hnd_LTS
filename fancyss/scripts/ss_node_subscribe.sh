@@ -3680,6 +3680,7 @@ sub_run_cache_postwrite_steps(){
 
 sub_after_nodes_written(){
 	local input_file="$1"
+	sub_bind_clash_dialer_proxies_in_schema2
 	sub_run_reference_postwrite_steps "${input_file}"
 	sub_run_cache_postwrite_steps
 }
@@ -4081,7 +4082,7 @@ sub_extract_clash_dialer_proxy_map(){
 		}
 		function add_group_member(val) {
 			val = unquote(val)
-			if (val == "" || val == "DIRECT" || val == "REJECT") return
+			if (val == "") return
 			cur_g_cnt++
 			if (cur_g_cnt == 1) cur_g_first = val
 		}
@@ -4098,10 +4099,10 @@ sub_extract_clash_dialer_proxy_map(){
 				flush_group()
 				if (tr ~ /^proxies[ \t]*:/) {
 					section = "proxies"
-					section_indent = ind
+					item_indent = -1
 				} else if (tr ~ /^proxy-groups[ \t]*:/) {
 					section = "groups"
-					section_indent = ind
+					group_item_indent = -1
 				} else {
 					section = ""
 				}
@@ -4109,9 +4110,11 @@ sub_extract_clash_dialer_proxy_map(){
 			}
 
 			if (section == "proxies") {
-				if (tr ~ /^-[ \t]/) {
+				if (tr ~ /^-[ \t]/ && (item_indent < 0 || ind == item_indent)) {
 					flush_proxy()
 					item_indent = ind
+					match(tr, /^-[ \t]+/)
+					field_indent = ind + RLENGTH
 					rest = trim(substr(tr, 2))
 					if (substr(rest, 1, 1) == "{" && substr(rest, length(rest), 1) == "}") {
 						split_flow_kv(substr(rest, 2, length(rest) - 2), kv)
@@ -4127,7 +4130,7 @@ sub_extract_clash_dialer_proxy_map(){
 							else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
 						}
 					}
-				} else if (ind > item_indent) {
+				} else if (ind == field_indent) {
 					cpos = index(tr, ":")
 					if (cpos > 1) {
 						k = trim(substr(tr, 1, cpos - 1))
@@ -4137,7 +4140,7 @@ sub_extract_clash_dialer_proxy_map(){
 					}
 				}
 			} else if (section == "groups") {
-				if (tr ~ /^-[ \t]/ && (!in_group_proxies || ind <= group_item_indent)) {
+				if (tr ~ /^-[ \t]/ && (group_item_indent < 0 || ind == group_item_indent)) {
 					flush_group()
 					group_item_indent = ind
 					rest = trim(substr(tr, 2))
@@ -4157,7 +4160,7 @@ sub_extract_clash_dialer_proxy_map(){
 							if (k == "name") cur_g_name = unquote(v)
 						}
 					}
-				} else if (in_group_proxies && tr ~ /^-[ \t]/ && ind > group_proxies_indent) {
+				} else if (in_group_proxies && tr ~ /^-[ \t]/ && ind >= group_proxies_indent) {
 					add_group_member(substr(tr, 2))
 				} else if (ind > group_item_indent) {
 					in_group_proxies = 0
@@ -4188,7 +4191,7 @@ sub_extract_clash_dialer_proxy_map(){
 				kind = "proxy"
 				depth = 0
 				while ((target in group_exists) && depth < 5) {
-					if (group_member_cnt[target] == 1 && group_single_member[target] != "") {
+					if (group_member_cnt[target] == 1 && group_single_member[target] != "" && group_single_member[target] != "DIRECT" && group_single_member[target] != "REJECT") {
 						target = group_single_member[target]
 						depth++
 					} else {
@@ -4235,6 +4238,7 @@ sub_annotate_parsed_nodes_with_clash_dialer(){
 			. + {
 				"_clash_dialer_proxy_raw": $m[$n].target,
 				"_clash_dialer_proxy_kind": $m[$n].kind,
+				"_dialer_proxy_unresolved": "1",
 				"_dialer_proxy_name": $m[$n].target
 			}
 		  else
@@ -4266,8 +4270,6 @@ sub_bind_clash_dialer_proxies_in_schema2(){
 	local match_id=""
 	local scope_match_id=""
 	local scope_match_cnt=0
-	local global_match_id=""
-	local global_match_cnt=0
 	local target_ident=""
 	local target_name=""
 	local updated_json=""
@@ -4298,9 +4300,6 @@ sub_bind_clash_dialer_proxies_in_schema2(){
 			(._clash_dialer_proxy_kind // "" | tostring)
 		] | join("\u001f")' 2>/dev/null)" || continue
 		printf '%s\n' "${packed}" >> "${index_file}"
-		case "${packed}" in
-		*"${sep}${sep}"*) ;;
-		esac
 		IFS="${sep}" read -r _i _n _p _s raw_target _k <<-EOF
 ${packed}
 EOF
@@ -4323,27 +4322,20 @@ EOF
 		else
 			scope_match_id=""
 			scope_match_cnt=0
-			global_match_id=""
-			global_match_cnt=0
 			while IFS="${sep}" read -r cand_id cand_name cand_profile cand_scope _cr _ck
 			do
 				[ -n "${cand_id}" ] || continue
 				[ "${cand_id}" = "${node_id}" ] && continue
 				[ "${cand_name}" = "${raw_target}" ] || continue
-				global_match_cnt=$((global_match_cnt + 1))
-				global_match_id="${cand_id}"
-				if [ -n "${src_profile}" ] && [ "${cand_profile}" = "${src_profile}" ]; then
-					scope_match_cnt=$((scope_match_cnt + 1))
-					scope_match_id="${cand_id}"
-				elif [ -n "${src_scope}" ] && [ "${cand_scope}" = "${src_scope}" ]; then
-					scope_match_cnt=$((scope_match_cnt + 1))
-					scope_match_id="${cand_id}"
+				[ "${cand_profile}" = "${src_profile}" ] || continue
+				if [ -z "${src_profile}" ] && [ "${cand_scope}" != "${src_scope}" ]; then
+					continue
 				fi
+				scope_match_cnt=$((scope_match_cnt + 1))
+				scope_match_id="${cand_id}"
 			done < "${index_file}"
 			if [ "${scope_match_cnt}" = "1" ]; then
 				match_id="${scope_match_id}"
-			elif [ "${global_match_cnt}" = "1" ]; then
-				match_id="${global_match_id}"
 			fi
 		fi
 
@@ -5389,7 +5381,6 @@ json2skipd(){
 			SUB_FAST_APPEND_USED=1
 			SUB_FAST_APPEND=0
 			SUB_FAST_APPEND_REUSE=1
-			sub_bind_clash_dialer_proxies_in_schema2
 			if [ -z "$(fss_get_current_node_id)" ];then
 				local first_id=$(sub_list_node_ids | sed -n '1p')
 				[ -n "${first_id}" ] && fss_set_current_node_id "${first_id}"
@@ -5400,7 +5391,6 @@ json2skipd(){
 			return 0
 		fi
 		sub_write_nodes_schema2 "${DIR}/${file_name}.txt" || return 1
-		sub_bind_clash_dialer_proxies_in_schema2
 		if [ "${SUB_REWRITE_ALL}" = "1" ];then
 			sub_restore_active_nodes_after_rewrite "${DIR}/${file_name}.txt"
 			SUB_REWRITE_ALL=0
