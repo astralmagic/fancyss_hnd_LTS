@@ -574,6 +574,18 @@ fss_shunt_sync_identity_shadows() {
 		new_default_identity="$(fss_get_node_identity_by_id "${default_target}" 2>/dev/null)"
 		[ -n "${new_default_identity}" ] && dbus set ${FSS_SHUNT_DEFAULT_NODE_IDENTITY_DBUS_KEY}="${new_default_identity}"
 	fi
+
+	local ipv6_target="${ss_basic_proxy_ipv6_node}"
+	local ipv6_identity=""
+	local new_ipv6_identity=""
+	[ -n "${ipv6_target}" ] || ipv6_target="$(dbus get ss_basic_proxy_ipv6_node 2>/dev/null)"
+	ipv6_identity="$(dbus get ss_basic_proxy_ipv6_node_identity 2>/dev/null)"
+	if [ -z "${ipv6_target}" ]; then
+		[ -n "${ipv6_identity}" ] && dbus set ss_basic_proxy_ipv6_node_identity=""
+	elif fss_shunt_target_is_proxy_node "${ipv6_target}" && [ -z "${ipv6_identity}" ]; then
+		new_ipv6_identity="$(fss_get_node_identity_by_id "${ipv6_target}" 2>/dev/null)"
+		[ -n "${new_ipv6_identity}" ] && dbus set ss_basic_proxy_ipv6_node_identity="${new_ipv6_identity}"
+	fi
 }
 
 fss_shunt_resolve_target_id() {
@@ -1409,11 +1421,120 @@ fss_shunt_host_from_url() {
 	printf '%s\n' "${host}"
 }
 
+fss_shunt_get_ipv6_outbound_mode() {
+	case "${ss_basic_proxy_ipv6_outbound}" in
+	node|reject|direct)
+		printf '%s\n' "${ss_basic_proxy_ipv6_outbound}"
+		;;
+	*)
+		printf '%s\n' "follow"
+		;;
+	esac
+}
+
+fss_shunt_get_ipv6_priority_mode() {
+	case "${ss_basic_proxy_ipv6_priority}" in
+	fallback)
+		printf '%s\n' "fallback"
+		;;
+	*)
+		printf '%s\n' "override"
+		;;
+	esac
+}
+
+fss_shunt_get_ipv6_proxy_target() {
+	[ "${ss_basic_proxy_ipv6}" = "1" ] || return 0
+	[ "$(fss_shunt_get_ipv6_outbound_mode)" = "node" ] || return 0
+	local node_id="${ss_basic_proxy_ipv6_node}"
+	local node_identity=""
+	local mapped=""
+	[ -n "${node_id}" ] || node_id="$(dbus get ss_basic_proxy_ipv6_node 2>/dev/null)"
+	node_identity="${ss_basic_proxy_ipv6_node_identity}"
+	[ -n "${node_identity}" ] || node_identity="$(dbus get ss_basic_proxy_ipv6_node_identity 2>/dev/null)"
+	if [ -n "${node_id}" ] || [ -n "${node_identity}" ]; then
+		mapped="$(fss_shunt_resolve_target_id "${node_id}" "${node_identity}" 2>/dev/null)" || mapped=""
+		[ -n "${mapped}" ] && node_id="${mapped}"
+	fi
+	case "${node_id}" in
+	""|*[!0-9]*)
+		return 0
+		;;
+	esac
+	if fss_shunt_target_is_proxy_node "${node_id}"; then
+		echo "${node_id}"
+		return 0
+	fi
+	return 0
+}
+
+fss_shunt_needs_ipv6_inbound() {
+	[ "${ss_basic_proxy_ipv6}" = "1" ] || return 1
+	local outbound_mode="$(fss_shunt_get_ipv6_outbound_mode)"
+	local priority_mode="$(fss_shunt_get_ipv6_priority_mode)"
+	case "${outbound_mode}" in
+	node)
+		[ -n "$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)" ] && return 0
+		return 1
+		;;
+	reject|direct)
+		[ "${priority_mode}" = "fallback" ] && return 0
+		return 1
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+fss_shunt_ipv6_override_proxy_rules() {
+	fss_shunt_needs_ipv6_inbound || return 1
+	[ "$(fss_shunt_get_ipv6_priority_mode)" = "override" ]
+}
+
+fss_shunt_emit_ipv6_exit_route_rule() {
+	fss_shunt_needs_ipv6_inbound || return 0
+	local outbound_mode="$(fss_shunt_get_ipv6_outbound_mode)"
+	local target_id=""
+	local runtime_out=""
+	local outbound_tag=""
+
+	case "${outbound_mode}" in
+	node)
+		target_id="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
+		if [ -n "${target_id}" ]; then
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json"
+			if [ -s "${runtime_out}" ]; then
+				outbound_tag="proxy${target_id}"
+			else
+				fss_shunt_log "⚠️IPv6出口节点[${target_id}]出站配置不可用，已安全回退为拦截（reject）以防止IPv6泄漏。"
+				outbound_tag="reject"
+			fi
+		else
+			outbound_tag="reject"
+		fi
+		;;
+	reject)
+		outbound_tag="reject"
+		;;
+	direct)
+		outbound_tag="direct"
+		;;
+	*)
+		return 0
+		;;
+	esac
+
+	printf '      {"type":"field","ruleTag":"fss_in_ipv6_exit","inboundTag":["tproxy-in-v6"],"network":"tcp,udp","outboundTag":"%s"}' "${outbound_tag}"
+}
+
 fss_shunt_emit_status_probe_route_rule() {
 	local current_id="$1"
 	local domains_tmp="${TMPDIR:-/tmp}/fss_shunt_status_domains.$$"
 	local host=""
 	local values_json=""
+	local ipv6_target=""
+	local runtime_out=""
 
 	: > "${domains_tmp}" || return 0
 	for url in "${ss_basic_furl}" "${ss_basic_curl}"
@@ -1428,7 +1549,20 @@ fss_shunt_emit_status_probe_route_rule() {
 	fi
 	rm -f "${domains_tmp}" >/dev/null 2>&1
 	[ -n "${values_json}" ] && [ "${values_json}" != "[]" ] || return 0
-	printf '        {"type":"field","ruleTag":"fss_status_probe","domain":%s,"outboundTag":"proxy%s"}' "${values_json}" "${current_id}"
+	if fss_shunt_needs_ipv6_inbound; then
+		printf '        {"type":"field","ruleTag":"fss_status_probe","inboundTag":["tproxy-in"],"domain":%s,"outboundTag":"proxy%s"}' "${values_json}" "${current_id}"
+		if [ "$(fss_shunt_get_ipv6_outbound_mode)" = "node" ]; then
+			if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
+		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
+	fi
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_outbounds.json"
+			if [ -n "${ipv6_target}" ] && [ -s "${runtime_out}" ]; then
+				printf ',\n        {"type":"field","ruleTag":"fss_in_status_probe_v6","inboundTag":["tproxy-in-v6"],"domain":%s,"outboundTag":"proxy%s"}' "${values_json}" "${ipv6_target}"
+			fi
+		fi
+	else
+		printf '        {"type":"field","ruleTag":"fss_status_probe","domain":%s,"outboundTag":"proxy%s"}' "${values_json}" "${current_id}"
+	fi
 }
 
 fss_shunt_get_webrtc_proxy_target() {
@@ -1478,6 +1612,7 @@ fss_shunt_emit_outbounds_json() {
 	local node_id=""
 	local default_target=""
 	local webrtc_target=""
+	local ipv6_target=""
 	local runtime_out=""
 
 	runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${current_id}_outbounds.json"
@@ -1499,6 +1634,16 @@ fss_shunt_emit_outbounds_json() {
 			cat "${runtime_out}"
 		fi
 	fi
+	if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
+		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
+	fi
+	if [ -n "${ipv6_target}" ] && [ "${ipv6_target}" != "${current_id}" ] && [ "${ipv6_target}" != "${default_target}" ] && [ "${ipv6_target}" != "${webrtc_target}" ]; then
+		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_outbounds.json"
+		if [ -s "${runtime_out}" ]; then
+			printf ',\n'
+			cat "${runtime_out}"
+		fi
+	fi
 	if [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
 		while IFS= read -r node_id
 		do
@@ -1506,6 +1651,7 @@ fss_shunt_emit_outbounds_json() {
 			[ "${node_id}" = "${current_id}" ] && continue
 			[ "${node_id}" = "${default_target}" ] && continue
 			[ "${node_id}" = "${webrtc_target}" ] && continue
+			[ "${node_id}" = "${ipv6_target}" ] && continue
 			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
 			[ -s "${runtime_out}" ] || continue
 			printf ',\n'
@@ -1602,13 +1748,17 @@ fss_shunt_emit_routing_rule_line() {
 	local target_id="$3"
 	local rule_tag="$4"
 	local outbound_tag=""
+	local inbound_part=""
 
 	[ -n "${values_json}" ] || return 1
 	outbound_tag="$(fss_shunt_target_outbound_tag "${target_id}")"
+	if fss_shunt_ipv6_override_proxy_rules && ! fss_shunt_target_is_special "${target_id}"; then
+		inbound_part='"inboundTag":["tproxy-in"],'
+	fi
 	if [ -n "${rule_tag}" ]; then
-		printf '        {"type":"field","ruleTag":"%s","%s":%s,"outboundTag":"%s"}' "${rule_tag}" "${field_name}" "${values_json}" "${outbound_tag}"
+		printf '        {"type":"field","ruleTag":"%s",%s"%s":%s,"outboundTag":"%s"}' "${rule_tag}" "${inbound_part}" "${field_name}" "${values_json}" "${outbound_tag}"
 	else
-		printf '        {"type":"field","%s":%s,"outboundTag":"%s"}' "${field_name}" "${values_json}" "${outbound_tag}"
+		printf '        {"type":"field",%s"%s":%s,"outboundTag":"%s"}' "${inbound_part}" "${field_name}" "${values_json}" "${outbound_tag}"
 	fi
 }
 
@@ -2046,6 +2196,7 @@ fss_shunt_prepare_outbound_cache() {
 	local node_id=""
 	local default_target=""
 	local webrtc_target=""
+	local ipv6_target=""
 
 	: > "${ids_file}" || return 1
 	echo "${current_id}" >> "${ids_file}"
@@ -2056,6 +2207,12 @@ fss_shunt_prepare_outbound_cache() {
 	webrtc_target="$(fss_shunt_get_webrtc_proxy_target 2>/dev/null)"
 	if [ -n "${webrtc_target}" ]; then
 		echo "${webrtc_target}" >> "${ids_file}"
+	fi
+	if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
+		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
+	fi
+	if [ -n "${ipv6_target}" ]; then
+		echo "${ipv6_target}" >> "${ids_file}"
 	fi
 	if [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
 		while IFS= read -r node_id
@@ -2084,6 +2241,7 @@ fss_shunt_build_xray_config() {
 	local dns_rule=""
 	local status_rule=""
 	local webrtc_rule=""
+	local ipv6_exit_rule=""
 	local route_rules_file="${tmp_file}.rules"
 	local build_started=0
 	local build_elapsed=0
@@ -2152,6 +2310,27 @@ EOF2
 	        "routeOnly": true
 	      }
 	    },
+EOF2
+	if fss_shunt_needs_ipv6_inbound; then
+		cat >> "${tmp_file}" <<-EOF2
+	    {
+	      "tag": "tproxy-in-v6",
+	      "listen": "0.0.0.0",
+	      "port": 3334,
+	      "protocol": "dokodemo-door",
+	      "settings": {
+	        "network": "tcp,udp",
+	        "followRedirect": true
+	      },
+	      "sniffing": {
+	        "enabled": true,
+	        "destOverride": ["http", "tls"],
+	        "routeOnly": true
+	      }
+	    },
+EOF2
+	fi
+	cat >> "${tmp_file}" <<-EOF2
 	    {
 	      "tag": "api-in",
 	      "listen": "127.0.0.1",
@@ -2195,6 +2374,10 @@ EOF2
 		printf ',\n' >> "${tmp_file}"
 		cat "${route_rules_file}" >> "${tmp_file}"
 		printf '\n' >> "${tmp_file}"
+	fi
+	ipv6_exit_rule="$(fss_shunt_emit_ipv6_exit_route_rule)"
+	if [ -n "${ipv6_exit_rule}" ]; then
+		printf ',\n%s\n' "${ipv6_exit_rule}" >> "${tmp_file}"
 	fi
 	cat >> "${tmp_file}" <<-EOF2
 	,

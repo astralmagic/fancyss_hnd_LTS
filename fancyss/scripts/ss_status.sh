@@ -34,7 +34,7 @@ LOGTIME=$(TZ=UTC-8 date -R "+%Y-%m-%d %H:%M:%S")
 HEART_STATUS=$(dbus get ss_heart_beat)
 CHN_TEST_SITE="${ss_basic_curl}"
 FRN_TEST_SITE="${ss_basic_furl}"
-PROXY_IPV6=$(dbus get ss_basic_proxy_ipv6)
+PROXY_IPV6=$(fss_status_proxy_ipv6_flag)
 [ -n "${CHN_TEST_SITE}" ] || CHN_TEST_SITE="$(get_fancyss_default_curl)"
 [ -n "${FRN_TEST_SITE}" ] || FRN_TEST_SITE="$(get_fancyss_default_furl)"
 

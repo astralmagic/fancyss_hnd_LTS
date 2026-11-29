@@ -545,6 +545,22 @@ if [ "${FSS_BASE_SKIP_DBUS_EXPORT:-0}" != "1" ]; then
 fi
 
 #----------------------------
+fss_status_proxy_ipv6_flag() {
+	local enabled="$(dbus get ss_basic_proxy_ipv6 2>/dev/null)"
+	if [ "${enabled}" != "1" ]; then
+		echo "0"
+		return 0
+	fi
+	local outbound="$(dbus get ss_basic_proxy_ipv6_outbound 2>/dev/null)"
+	local mode="$(dbus get ss_basic_mode 2>/dev/null)"
+	local priority="$(dbus get ss_basic_proxy_ipv6_priority 2>/dev/null)"
+	if [ "${outbound}" = "reject" ] && { [ "${mode}" != "7" ] || [ "${priority}" != "fallback" ]; }; then
+		echo "0"
+		return 0
+	fi
+	echo "1"
+}
+
 number_test(){
 	case $1 in
 		''|*[!0-9]*)

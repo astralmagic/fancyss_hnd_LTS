@@ -790,7 +790,16 @@ generate_smartdns_runtime_policy_file() {
 # ------------------------------------------------------------------------------
 EOF
 
-	if [ "${ss_basic_proxy_ipv6}" = "1" ];then
+	local ipv6_allow_aaaa="0"
+	if [ "${ss_basic_proxy_ipv6}" = "1" ]; then
+		if [ "${ss_basic_proxy_ipv6_outbound}" = "reject" ] && { [ "${mode}" != "7" ] || [ "${ss_basic_proxy_ipv6_priority:-override}" != "fallback" ]; }; then
+			ipv6_allow_aaaa="0"
+		else
+			ipv6_allow_aaaa="1"
+		fi
+	fi
+
+	if [ "${ipv6_allow_aaaa}" = "1" ];then
 		cat >> "${outfile}" <<-'EOF'
 # 已开启 IPv6 透明代理：
 # 保留 SmartDNS 对各域名集合的 AAAA 响应能力。

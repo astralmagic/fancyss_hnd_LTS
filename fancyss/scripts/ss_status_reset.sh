@@ -48,9 +48,25 @@ pick_status_urls() {
 	printf '%s\n%s\n' "${chn}" "${frn}"
 }
 
+status_proxy_ipv6_flag() {
+	local enabled="$(dbus get ss_basic_proxy_ipv6 2>/dev/null)"
+	if [ "${enabled}" != "1" ]; then
+		echo "0"
+		return 0
+	fi
+	local outbound="$(dbus get ss_basic_proxy_ipv6_outbound 2>/dev/null)"
+	local mode="$(dbus get ss_basic_mode 2>/dev/null)"
+	local priority="$(dbus get ss_basic_proxy_ipv6_priority 2>/dev/null)"
+	if [ "${outbound}" = "reject" ] && { [ "${mode}" != "7" ] || [ "${priority}" != "fallback" ]; }; then
+		echo "0"
+		return 0
+	fi
+	echo "1"
+}
+
 write_waiting_cache() {
 	local now="$(TZ=UTC-8 date -R "+%Y-%m-%d %H:%M:%S")"
-	local ipv6="$(dbus get ss_basic_proxy_ipv6)"
+	local ipv6="$(status_proxy_ipv6_flag)"
 	mkdir -p /tmp/upload >/dev/null 2>&1
 	if [ "${ipv6}" = "1" ];then
 		printf '%s' "国外IPv4 【${now}】：等待...@@国外IPv6 【${now}】：等待...@@国内连接 【${now}】：等待..." > "${STATUS_DAEMON_LEGACY}"
@@ -105,7 +121,7 @@ start_status_runtime() {
 	[ -x "${STATUS_TOOL_BIN}" ] || return 1
 	local chn_url=""
 	local frn_url=""
-	local proxy_ipv6="$(dbus get ss_basic_proxy_ipv6)"
+	local proxy_ipv6="$(status_proxy_ipv6_flag)"
 	local interval_ms="$(pick_status_interval_ms)"
 	ensure_waiting_cache
 	{

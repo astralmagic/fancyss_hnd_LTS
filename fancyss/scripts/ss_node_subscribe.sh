@@ -3798,6 +3798,35 @@ sub_apply_shunt_reference_rewrite(){
 		;;
 	esac
 
+	local ipv6_target=""
+	local ipv6_identity=""
+	ipv6_target="$(dbus get ss_basic_proxy_ipv6_node)"
+	ipv6_identity="$(dbus get ss_basic_proxy_ipv6_node_identity)"
+	if [ -n "${ipv6_target}${ipv6_identity}" ];then
+		mapped_target="$(sub_resolve_reference_new_id "${ipv6_target}" "${ipv6_identity}" 2>/dev/null)"
+		if [ -n "${mapped_target}" ];then
+			mapped_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+			[ -n "${mapped_identity}" ] || mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)"
+			if [ "${mapped_target}" != "${ipv6_target}" ];then
+				dbus set ss_basic_proxy_ipv6_node="${mapped_target}"
+				changed_default=$((changed_default + 1))
+			fi
+			if [ -n "${mapped_identity}" ] && [ "${mapped_identity}" != "${ipv6_identity}" ];then
+				dbus set ss_basic_proxy_ipv6_node_identity="${mapped_identity}"
+				synced_identities=$((synced_identities + 1))
+			fi
+		else
+			sub_reference_notice_add \
+				"ipv6_exit" \
+				"IPv6出口节点已失效" \
+				"IPv6出口策略指定的代理节点已无法恢复，请到【附加功能】-【代理行为】重新选择IPv6出口节点。" \
+				"${ipv6_target}" \
+				"" \
+				"missing"
+			unresolved=$((unresolved + 1))
+		fi
+	fi
+
 	rules_b64="$(dbus get ss_basic_shunt_rules)"
 	[ -n "${rules_b64}" ] || {
 		[ "${changed_default}" -gt 0 -o "${synced_identities}" -gt 0 -o "${unresolved}" -gt 0 ] && echo_date "🧭分流引用已同步：兜底调整 ${changed_default} 项，规则调整 ${changed_rules} 项，补全 identity ${synced_identities} 项，未解析 ${unresolved} 项。"
