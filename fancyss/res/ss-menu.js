@@ -958,7 +958,7 @@ function openssHint(itemNum, flag) {
 		statusmenu += "1. <b>IPv6 出口策略</b>：<br />";
 		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>跟随当前主节点 / 分流规则（follow）</b>：与原有行为一致，命中代理规则的 IPv6 流量随当前主节点或分流规则转发；要求节点本身支持 IPv6。<br />";
 		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>指定 IPv6 出口节点（node）</b>：将命中的 IPv6 流量通过独立透明代理端口（3334）转发至指定的双栈/IPv6 节点（如 WARP 或独立双栈落地）。支持 <b>Xray 分流模式</b> 以及所有 <b>Xray 驱动的单节点模式</b>（SS/VMess/VLESS/Trojan/Hysteria2）；若主核心不支持 Xray 或指定节点不可用，将自动安全回退为【拦截并回退 IPv4】以防泄漏。<br />";
-		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>拦截并回退 IPv4（reject，防泄漏）</b>：保留国内/白名单/内网 IPv6 直连，在 ip6tables filter 链中对命中代理链的 IPv6 TCP/UDP 直接 REJECT（触发客户端 Happy Eyeballs 秒切 IPv4 走主代理），同时 DNS 保持过滤代理域名 AAAA。全模式、全协议通用，可彻底阻断字面量 IPv6 与 DoH/DoT 导致的泄漏。<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>拦截并回退 IPv4（reject，防泄漏）</b>：保留国内/白名单/内网 IPv6 直连，对启用代理的主机按全部端口拦截非直连 IPv6 TCP/UDP，客户端可回退到 IPv4。单节点模式同步过滤代理域名 AAAA。Xray 分流模式保留 AAAA，让命中入口的流量先按显式 DIRECT / REJECT 规则处理。<br />";
 		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>直连放行（direct）</b>：保留 AAAA 解析并放行 IPv6 直连（在 Xray 分流模式下配合「仅作默认兜底」可实现分流命中走节点、未命中直连）。<br /><br />";
 		statusmenu += "2. <b>分流模式 IPv6 优先级</b>（仅 Xray 分流模式且非 follow 时生效）：<br />";
 		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>统一出口（优先于分流规则，推荐）</b>：除用户显式配置的 DIRECT / REJECT 规则和国内直连外，所有代理 IPv6 统一走指定 IPv6 出口，避免个别分流节点不支持 IPv6 导致断连。<br />";

@@ -580,9 +580,7 @@ fss_shunt_sync_identity_shadows() {
 	local new_ipv6_identity=""
 	[ -n "${ipv6_target}" ] || ipv6_target="$(dbus get ss_basic_proxy_ipv6_node 2>/dev/null)"
 	ipv6_identity="$(dbus get ss_basic_proxy_ipv6_node_identity 2>/dev/null)"
-	if [ -z "${ipv6_target}" ]; then
-		[ -n "${ipv6_identity}" ] && dbus set ss_basic_proxy_ipv6_node_identity=""
-	elif fss_shunt_target_is_proxy_node "${ipv6_target}" && [ -z "${ipv6_identity}" ]; then
+	if [ -n "${ipv6_target}" ] && [ -z "${ipv6_identity}" ] && fss_shunt_target_is_proxy_node "${ipv6_target}"; then
 		new_ipv6_identity="$(fss_get_node_identity_by_id "${ipv6_target}" 2>/dev/null)"
 		[ -n "${new_ipv6_identity}" ] && dbus set ss_basic_proxy_ipv6_node_identity="${new_ipv6_identity}"
 	fi
@@ -1443,47 +1441,34 @@ fss_shunt_get_ipv6_priority_mode() {
 	esac
 }
 
+fss_shunt_resolve_ipv6_node_id() {
+	local node_id="${ss_basic_proxy_ipv6_node:-}"
+	local identity="${ss_basic_proxy_ipv6_node_identity:-}"
+	[ -n "${node_id}" ] || node_id="$(dbus get ss_basic_proxy_ipv6_node 2>/dev/null)"
+	[ -n "${identity}" ] || identity="$(dbus get ss_basic_proxy_ipv6_node_identity 2>/dev/null)"
+	if [ -n "${identity}" ] && { [ -z "${node_id}" ] || [ "$(fss_get_node_identity_by_id "${node_id}" 2>/dev/null)" != "${identity}" ]; }; then
+		node_id="$(fss_find_node_id_by_identity "${identity}" 2>/dev/null)" || return 1
+	fi
+	case "${node_id}" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	fss_shunt_target_is_proxy_node "${node_id}" || return 1
+	printf '%s\n' "${node_id}"
+}
+
 fss_shunt_get_ipv6_proxy_target() {
 	[ "${ss_basic_proxy_ipv6}" = "1" ] || return 0
 	[ "$(fss_shunt_get_ipv6_outbound_mode)" = "node" ] || return 0
-	local node_id="${ss_basic_proxy_ipv6_node}"
-	local node_identity=""
-	local mapped=""
-	[ -n "${node_id}" ] || node_id="$(dbus get ss_basic_proxy_ipv6_node 2>/dev/null)"
-	node_identity="${ss_basic_proxy_ipv6_node_identity}"
-	[ -n "${node_identity}" ] || node_identity="$(dbus get ss_basic_proxy_ipv6_node_identity 2>/dev/null)"
-	if [ -n "${node_id}" ] || [ -n "${node_identity}" ]; then
-		mapped="$(fss_shunt_resolve_target_id "${node_id}" "${node_identity}" 2>/dev/null)" || mapped=""
-		[ -n "${mapped}" ] && node_id="${mapped}"
-	fi
-	case "${node_id}" in
-	""|*[!0-9]*)
-		return 0
-		;;
-	esac
-	if fss_shunt_target_is_proxy_node "${node_id}"; then
-		echo "${node_id}"
-		return 0
-	fi
-	return 0
+	fss_shunt_resolve_ipv6_node_id
 }
 
 fss_shunt_needs_ipv6_inbound() {
 	[ "${ss_basic_proxy_ipv6}" = "1" ] || return 1
-	local outbound_mode="$(fss_shunt_get_ipv6_outbound_mode)"
-	local priority_mode="$(fss_shunt_get_ipv6_priority_mode)"
-	case "${outbound_mode}" in
-	node)
-		[ -n "$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)" ] && return 0
-		return 1
-		;;
-	reject|direct)
-		[ "${priority_mode}" = "fallback" ] && return 0
-		return 1
-		;;
-	*)
-		return 1
-		;;
+	[ "${FSS_IPV6_RUNTIME_MODE:-}" != "reject_fw" ] || return 1
+	case "$(fss_shunt_get_ipv6_outbound_mode)" in
+	node) [ -n "$(fss_shunt_get_ipv6_proxy_target)" ] ;;
+	reject|direct) return 0 ;;
+	*) return 1 ;;
 	esac
 }
 
@@ -1507,7 +1492,7 @@ fss_shunt_emit_ipv6_exit_route_rule() {
 			if [ -s "${runtime_out}" ]; then
 				outbound_tag="proxy${target_id}"
 			else
-				fss_shunt_log "⚠️IPv6出口节点[${target_id}]出站配置不可用，已安全回退为拦截（reject）以防止IPv6泄漏。"
+				fss_shunt_log "⚠️IPv6出口节点[${target_id}]出站配置不可用，已安全回退为拦截（reject）以防止IPv6泄漏。" >&2
 				outbound_tag="reject"
 			fi
 		else
@@ -1552,9 +1537,7 @@ fss_shunt_emit_status_probe_route_rule() {
 	if fss_shunt_needs_ipv6_inbound; then
 		printf '        {"type":"field","ruleTag":"fss_status_probe","inboundTag":["tproxy-in"],"domain":%s,"outboundTag":"proxy%s"}' "${values_json}" "${current_id}"
 		if [ "$(fss_shunt_get_ipv6_outbound_mode)" = "node" ]; then
-			if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
-		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
-	fi
+			ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
 			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_outbounds.json"
 			if [ -n "${ipv6_target}" ] && [ -s "${runtime_out}" ]; then
 				printf ',\n        {"type":"field","ruleTag":"fss_in_status_probe_v6","inboundTag":["tproxy-in-v6"],"domain":%s,"outboundTag":"proxy%s"}' "${values_json}" "${ipv6_target}"
@@ -2168,7 +2151,6 @@ fss_shunt_prune_runtime_targets_by_cache() {
 	local tmp_active="${FSS_SHUNT_RUNTIME_ACTIVE_FILE}.tmp.$$"
 	local node_id=""
 	local runtime_out=""
-	local keep_any=0
 
 	[ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ] || return 0
 	: > "${tmp_targets}"
@@ -2178,15 +2160,13 @@ fss_shunt_prune_runtime_targets_by_cache() {
 		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
 		[ -s "${runtime_out}" ] || continue
 		echo "${node_id}" >> "${tmp_targets}"
-		keep_any=1
 	done < "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
-	if [ "${keep_any}" = "1" ]; then
-		mv -f "${tmp_targets}" "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
-		awk -F '|' 'NR==FNR {keep[$1]=1; next} keep[$2]' "${FSS_SHUNT_RUNTIME_TARGET_FILE}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" > "${tmp_active}"
-		mv -f "${tmp_active}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
-	else
-		rm -f "${tmp_targets}" "${FSS_SHUNT_RUNTIME_TARGET_FILE}" "${tmp_active}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" >/dev/null 2>&1
-	fi
+	mv -f "${tmp_targets}" "${FSS_SHUNT_RUNTIME_TARGET_FILE}" || return 1
+	[ -f "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || return 0
+	awk -F '|' 'FILENAME == ARGV[1] { keep[$1]=1; next }
+		keep[$2] || $2 == "DIRECT" || $2 == "REJECT"' \
+		"${FSS_SHUNT_RUNTIME_TARGET_FILE}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" > "${tmp_active}" || return 1
+	mv -f "${tmp_active}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
 }
 
 fss_shunt_prepare_outbound_cache() {
@@ -2211,9 +2191,6 @@ fss_shunt_prepare_outbound_cache() {
 	if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
 		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
 	fi
-	if [ -n "${ipv6_target}" ]; then
-		echo "${ipv6_target}" >> "${ids_file}"
-	fi
 	if [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
 		while IFS= read -r node_id
 		do
@@ -2222,13 +2199,22 @@ fss_shunt_prepare_outbound_cache() {
 		done < "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
 	fi
 	sort -u "${ids_file}" -o "${ids_file}" 2>/dev/null || true
-	if fss_shunt_try_prepare_webtest_outbounds "${ids_file}"; then
-		[ -s "${runtime_out}" ] || return 1
-		fss_shunt_prune_runtime_targets_by_cache "${current_id}"
-		return 0
+	if [ -n "${ipv6_target}" ] && ! grep -Fxq "${ipv6_target}" "${ids_file}"; then
+		local with_ipv6="${ids_file}.ipv6"
+		cp -f "${ids_file}" "${with_ipv6}" && echo "${ipv6_target}" >> "${with_ipv6}" || return 1
+		if fss_shunt_try_prepare_webtest_outbounds "${with_ipv6}"; then
+			mv -f "${with_ipv6}" "${ids_file}" || return 1
+		else
+			rm -f "${with_ipv6}"
+			fss_shunt_log "IPv6 独立节点出站生成失败，保留主代理并启用 IPv6 防火墙拦截。"
+			FSS_IPV6_RUNTIME_MODE="reject_fw"
+			fss_shunt_try_prepare_webtest_outbounds "${ids_file}" || return 1
+		fi
+	else
+		fss_shunt_try_prepare_webtest_outbounds "${ids_file}" || return 1
 	fi
-	fss_shunt_log "⚠️复用webtest节点配置缓存失败，无法继续构建shunt运行时出站。"
-	return 1
+	[ -s "${runtime_out}" ] || return 1
+	fss_shunt_prune_runtime_targets_by_cache "${current_id}"
 }
 
 fss_shunt_build_xray_config() {

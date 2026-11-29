@@ -54,6 +54,9 @@ class IPv6OutboundPolicyTests(unittest.TestCase):
         script = f"""
 {fns}
 dbus() {{ return 1; }}
+fss_require_shunt_lib() {{ :; }}
+fss_shunt_target_is_proxy_node() {{ [ "$1" = "1" ] || [ "$1" = "9" ]; }}
+{extract_shell_function(SHUNT_SH, "fss_shunt_resolve_ipv6_node_id")}
 {cmd}
 """
         env = os.environ.copy()
@@ -96,12 +99,12 @@ dbus() {{ return 1; }}
             )
             self.assertEqual(out, "reject_fw|no", f"proto={proto}")
 
-        # 4. Reject in mode 7 override -> reject_fw; mode 7 fallback -> tproxy_v6:3334
+        # 4. Both shunt priorities use Xray to evaluate explicit DIRECT / REJECT.
         out_ovr = self._run_ssconfig_ipv6_helpers(
             {"ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": "reject", "ss_basic_proxy_ipv6_priority": "override", "ss_basic_mode": "7"},
             'echo "$(ipv6_proxy_runtime_mode)|$(get_tproxy_port6)"',
         )
-        self.assertEqual(out_ovr, "reject_fw|3333")
+        self.assertEqual(out_ovr, "tproxy_v6|3334")
 
         out_fb = self._run_ssconfig_ipv6_helpers(
             {"ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": "reject", "ss_basic_proxy_ipv6_priority": "fallback", "ss_basic_mode": "7"},
@@ -109,7 +112,7 @@ dbus() {{ return 1; }}
         )
         self.assertEqual(out_fb, "tproxy_v6|3334|yes")
 
-        # 5. Direct in single-node & mode 7 override -> direct_bypass; mode 7 fallback -> tproxy_v6:3334
+        # 5. Direct bypasses interception in single-node mode.
         out_dir = self._run_ssconfig_ipv6_helpers(
             {"ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": "direct", "ss_basic_mode": "2", "ss_basic_type": "1"},
             'echo "$(ipv6_proxy_runtime_mode)|$(ipv6_proxy_allows_proxy_aaaa && echo yes || echo no)"',
@@ -220,6 +223,9 @@ dbus() {{ return 1; }}
             script = f"""
 {fns}
 dbus() {{ return 1; }}
+fss_require_shunt_lib() {{ :; }}
+fss_shunt_target_is_proxy_node() {{ [ "$1" = "9" ]; }}
+{extract_shell_function(SHUNT_SH, "fss_shunt_resolve_ipv6_node_id")}
 echo_date() {{ :; }}
 run() {{ "$@"; }}
 prepare_single_node_ipv6_outbound_json() {{
@@ -259,6 +265,7 @@ printf '%s' "${{FSS_IPV6_EXIT_SERVER_ADDR}}" > "{addr_file}"
             for fn in [
                 "fss_shunt_get_ipv6_outbound_mode",
                 "fss_shunt_get_ipv6_priority_mode",
+                "fss_shunt_resolve_ipv6_node_id",
                 "fss_shunt_get_ipv6_proxy_target",
                 "fss_shunt_needs_ipv6_inbound",
                 "fss_shunt_ipv6_override_proxy_rules",
@@ -408,6 +415,18 @@ fss_shunt_build_xray_config "{cfg_file}" "1"
         rules_rej_fb = {r.get("ruleTag"): r for r in cfg_rej_fb["routing"]["rules"] if r.get("ruleTag")}
         self.assertEqual(rules_rej_fb["fss_in_ipv6_exit"]["outboundTag"], "reject")
 
+        for policy in ("direct", "reject"):
+            with self.subTest(policy=policy):
+                cfg = build_shunt_cfg({
+                    "ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": policy,
+                    "ss_basic_proxy_ipv6_priority": "override",
+                })
+                rules = {r.get("ruleTag"): r for r in cfg["routing"]["rules"]}
+                self.assertEqual(rules["fss_r_ai_domain"]["inboundTag"], ["tproxy-in"])
+                self.assertNotIn("inboundTag", rules["fss_r_cn_domain"])
+                self.assertNotIn("inboundTag", rules["fss_r_ad_domain"])
+                self.assertEqual(rules["fss_in_ipv6_exit"]["outboundTag"], policy)
+
         # Case E: follow -> no tproxy-in-v6, no fss_in_ipv6_exit
         cfg_follow = build_shunt_cfg(
             {
@@ -435,13 +454,12 @@ fss_shunt_build_xray_config "{cfg_file}" "1"
             script = f"""
 {fns}
 ss_basic_mode="2"
-IPV6_ACL_DEFAULT_PORTS="all"
+IPV6_ACL_DEFAULT_PORTS="80,443"
 IPV6_ACL_DEFAULT_LABEL="全部主机"
 IPV6_ACL_DEFAULT_MODE="2"
 IPV6_ACL_RULES=""
 resolve_ipv6_default_acl() {{ :; }}
 get_mode_name() {{ echo "大陆白名单模式"; }}
-factor() {{ [ -n "$1" ] && echo "$2 $1"; }}
 get_jump_mode() {{ [ "$1" = "0" ] && echo "j" || echo "j"; }}
 echo_date() {{ :; }}
 ip6tables() {{
@@ -462,6 +480,11 @@ _start_ipv6_reject_iptables
             self.assertIn("-t filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set chnroute6 dst -j RETURN", rules)
             self.assertIn("-t filter -A SHADOWSOCKS6_BLOCK_CHN -j SHADOWSOCKS6_BLOCK_ACT", rules)
             self.assertIn("-t filter -I FORWARD 1 -i br+ -j SHADOWSOCKS6_BLOCK", rules)
+
+            gfw = [rule for rule in rules if "-A SHADOWSOCKS6_BLOCK_GFW " in rule]
+            self.assertIn("--match-set chnroute6 dst -j RETURN", gfw[-2])
+            self.assertEqual(gfw[-1], "-t filter -A SHADOWSOCKS6_BLOCK_GFW -j SHADOWSOCKS6_BLOCK_ACT")
+            self.assertIn("-t filter -A SHADOWSOCKS6_BLOCK -p tcp -j SHADOWSOCKS6_BLOCK_CHN", rules)
 
     def test_smartdns_ipv6_policy_and_shunt_proxy_drop(self):
         fns = "\n\n".join(
@@ -492,7 +515,7 @@ smartdns_append_ipv6_policy "{out_file}" 1
                     "ss_basic_proxy_ipv6": "1",
                     "ss_basic_proxy_ipv6_outbound": "reject",
                     "ss_basic_proxy_ipv6_priority": "override",
-                    "ss_basic_mode": "7",
+                    "ss_basic_mode": "1",
                 }
             )
             subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, check=True)
@@ -524,6 +547,115 @@ fss_status_proxy_ipv6_flag
         self.assertEqual(run_flag({"ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": "reject", "ss_basic_mode": "7", "ss_basic_proxy_ipv6_priority": "override"}), "0")
         self.assertEqual(run_flag({"ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": "reject", "ss_basic_mode": "7", "ss_basic_proxy_ipv6_priority": "fallback"}), "1")
         self.assertEqual(run_flag({"ss_basic_proxy_ipv6": "1", "ss_basic_proxy_ipv6_outbound": "direct", "ss_basic_mode": "2"}), "1")
+
+    def test_reject_precheck_and_guard_require_a_working_ipv6_filter(self):
+        funcs = ["check_ipv6_proxy_prerequisites", "ipv6_proxy_enabled",
+                 "get_ipv6_proxy_priority_mode", "get_ipv6_proxy_outbound_mode",
+                 "ipv6_proxy_runtime_mode", "verify_proxy_ingress_rules",
+                 "ipv6_proxy_uses_tproxy", "ipv6_proxy_uses_reject_fw"]
+        code = "\n".join(extract_shell_function(SSCONFIG, name) for name in funcs)
+        script = """
+ss_basic_proxy_ipv6=1
+ss_basic_proxy_ipv6_outbound=reject
+ss_basic_mode=2
+nvram() { echo native; }
+echo_date() { :; }
+iptables() { return 0; }
+fail_closed_guard_has_mode() { return 1; }
+ip6tables() { return 1; }
+check_ipv6_proxy_prerequisites && exit 10
+[ "$ss_basic_proxy_ipv6" = 1 ] || exit 11
+verify_proxy_ingress_rules && exit 12
+ip6tables() { [ "$*" != "-t filter -C FORWARD -i br+ -j SHADOWSOCKS6_BLOCK" ]; }
+check_ipv6_proxy_prerequisites || exit 13
+verify_proxy_ingress_rules && exit 14
+ip6tables() { return 0; }
+verify_proxy_ingress_rules
+"""
+        subprocess.run(["sh", "-ec", code + script], check=True)
+
+    def test_node_exit_reload_uses_effective_firewall_mode(self):
+        code = "\n".join(extract_shell_function(SSCONFIG, name) for name in
+                         ["firewall_profile", "firewall_profile_matches", "restore_firewall_ipv6_mode"])
+        with tempfile.TemporaryDirectory() as tmp:
+            script = """
+ss_basic_proxy_ipv6=1
+ss_basic_proxy_ipv6_outbound=node
+ss_basic_mode=2
+ss_basic_type=4
+mangle=0
+iptables() { [ "$2" = nat ]; }
+ipv6_proxy_runtime_mode() { echo "$FSS_IPV6_RUNTIME_MODE"; }
+for mode in tproxy tproxy_v6 reject_fw; do
+    FSS_IPV6_RUNTIME_MODE=$mode
+    firewall_profile > "$FIREWALL_PROFILE"
+    unset FSS_IPV6_RUNTIME_MODE
+    restore_firewall_ipv6_mode
+    [ "$FSS_IPV6_RUNTIME_MODE" = "$mode" ] || exit 10
+    firewall_profile_matches && exit 11
+done
+echo 2:4:0 > "$FIREWALL_PROFILE"
+! restore_firewall_ipv6_mode
+"""
+            subprocess.run(["sh", "-ec", code + script], check=True,
+                           env=dict(os.environ, FIREWALL_PROFILE=str(Path(tmp) / "profile")))
+
+    def test_optional_exit_cache_failure_preserves_main_and_special_rules(self):
+        code = "\n".join(extract_shell_function(SHUNT_SH, name) for name in
+                         ["fss_shunt_prepare_outbound_cache", "fss_shunt_prune_runtime_targets_by_cache"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "targets").write_text("")
+            active = root / "active"
+            active.write_text("a|DIRECT|direct.domains\nb|REJECT|reject.domains\n")
+            script = """
+fss_shunt_get_effective_default_target() { echo 1; }
+fss_shunt_target_is_special() { return 1; }
+fss_shunt_get_webrtc_proxy_target() { :; }
+fss_shunt_get_ipv6_proxy_target() { echo 9; }
+fss_shunt_log() { :; }
+fss_shunt_try_prepare_webtest_outbounds() {
+    grep -Fxq 9 "$1" && return 1
+    grep -Fxq 1 "$1" || return 1
+    echo '{}' > "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/1_outbounds.json"
+}
+fss_shunt_prepare_outbound_cache 1
+[ "$FSS_IPV6_RUNTIME_MODE" = reject_fw ]
+"""
+            subprocess.run(["sh", "-ec", code + script], check=True, env=dict(
+                os.environ, FSS_SHUNT_RUNTIME_DIR=tmp, FSS_SHUNT_RUNTIME_OUTBOUND_DIR=tmp,
+                FSS_SHUNT_RUNTIME_TARGET_FILE=str(root / "targets"), FSS_SHUNT_RUNTIME_ACTIVE_FILE=str(active)))
+            self.assertEqual((root / "cache_ids.txt").read_text().splitlines(), ["1"])
+            self.assertEqual(active.read_text().splitlines(), ["a|DIRECT|direct.domains", "b|REJECT|reject.domains"])
+
+    def test_subscription_moves_exit_without_changing_primary(self):
+        subscribe = ROOT / "fancyss/scripts/ss_node_subscribe.sh"
+        code = "\n".join(extract_shell_function(subscribe, name) for name in
+                         ["sub_should_run_reference_postwrite", "sub_resolve_reference_new_id",
+                          "sub_resolve_reference_from_plan"])
+        code += "\n" + extract_shell_function(SHUNT_SH, "fss_shunt_resolve_ipv6_node_id")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan"
+            plan.write_text("map\tidentity\t9\told\t12\tnew\told name\tnew name\n")
+            script = """
+dbus() { case "$2" in ss_basic_mode) echo 2;; ss_basic_proxy_ipv6_node) echo 9;; esac; }
+sub_node_tool_plan_current_changed() { return 1; }
+sub_node_tool_plan_failover_changed() { return 1; }
+fss_node_id_exists() { return 0; }
+fss_find_node_id_by_identity() { [ "$1" = new ] && echo 12; }
+fss_get_node_identity_by_id() { case "$1" in 9) echo other;; 12) echo new;; esac; }
+fss_shunt_target_is_proxy_node() { return 0; }
+sub_should_run_reference_postwrite
+[ "$(sub_resolve_reference_new_id 9 old strict)" = 12 ]
+sub_resolve_reference_new_id 9 disappeared strict && exit 10
+ss_basic_proxy_ipv6_node=9
+ss_basic_proxy_ipv6_node_identity=new
+[ "$(fss_shunt_resolve_ipv6_node_id)" = 12 ]
+ss_basic_proxy_ipv6_node_identity=disappeared
+! fss_shunt_resolve_ipv6_node_id
+"""
+            subprocess.run(["sh", "-ec", code + script], check=True,
+                           env=dict(os.environ, SUB_NODE_TOOL_PLAN_FILE_CURRENT=str(plan)))
 
     def test_ui_and_hint_wired(self):
         asp = ASP_PATH.read_text(encoding="utf-8")

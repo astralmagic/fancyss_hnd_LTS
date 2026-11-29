@@ -7368,6 +7368,10 @@ function save() {
 	if (!check_shunt_rule_limits(shuntRulesState)) {
 		return false;
 	}
+	var ipv6NodeId = dbus["ss_basic_proxy_ipv6_node"] || "";
+	if (ipv6NodeId != (db_ss["ss_basic_proxy_ipv6_node"] || "") || !db_ss["ss_basic_proxy_ipv6_node_identity"]) {
+		dbus["ss_basic_proxy_ipv6_node_identity"] = get_node_identity(ipv6NodeId) || "";
+	}
 	dbus["ss_basic_shunt_default_node"] = "";
 	dbus["ss_basic_shunt_default_node_identity"] = "";
 	if (E("ss_basic_mode") && E("ss_basic_mode").value == "7") {
@@ -9101,7 +9105,7 @@ function sync_ipv6_proxy_ui() {
 		refresh_ipv6_node_options();
 	}
 }
-function ipv6_proxy_is_reject_fw_ui() {
+function ipv6_proxy_is_reject_fw_ui(includeShuntOverride) {
 	var enabled = E("ss_basic_proxy_ipv6")
 		? !!E("ss_basic_proxy_ipv6").checked
 		: (db_ss["ss_basic_proxy_ipv6"] == "1");
@@ -9117,7 +9121,7 @@ function ipv6_proxy_is_reject_fw_ui() {
 	var priority = E("ss_basic_proxy_ipv6_priority")
 		? String(E("ss_basic_proxy_ipv6_priority").value || "override")
 		: String(db_ss["ss_basic_proxy_ipv6_priority"] || "override");
-	return outbound == "reject" && (mode != "7" || priority != "fallback");
+	return outbound == "reject" && (mode != "7" || (includeShuntOverride && priority != "fallback"));
 }
 function sync_chinadns_ipv6_drop_proxy_ui() {
 	var dropProxy = E("ss_basic_chng_ipv6_drop_proxy");
@@ -9125,7 +9129,7 @@ function sync_chinadns_ipv6_drop_proxy_ui() {
 		return;
 	}
 	var ipv6Proxy = E("ss_basic_proxy_ipv6") && E("ss_basic_proxy_ipv6").checked;
-	var rejectFw = ipv6_proxy_is_reject_fw_ui();
+	var rejectFw = ipv6_proxy_is_reject_fw_ui(false);
 	var lockDrop = false;
 	var tip = "";
 	if (ipv6Proxy && rejectFw) {
@@ -14589,7 +14593,7 @@ function status_ipv6_enabled() {
 	if (!enabled) {
 		return false;
 	}
-	if (typeof ipv6_proxy_is_reject_fw_ui == "function" && ipv6_proxy_is_reject_fw_ui()) {
+	if (typeof ipv6_proxy_is_reject_fw_ui == "function" && ipv6_proxy_is_reject_fw_ui(true)) {
 		return false;
 	}
 	return true;

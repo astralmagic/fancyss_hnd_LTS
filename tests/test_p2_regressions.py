@@ -608,6 +608,7 @@ source "{ss_base_file}" || exit 1
                     "append_if_not_exists6",
                     "append_if_not_exists_with_cmd",
                     "insert_if_not_exists",
+                    "restore_firewall_ipv6_mode",
                     "apply_ss_by_nat",
                 )
             ]
