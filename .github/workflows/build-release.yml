@@ -51,6 +51,8 @@ jobs:
           FSS_TEST_BUSYBOX=/usr/bin/busybox python3 tests/test_ax86u_shell_compat.py -v
           FSS_TEST_BUSYBOX=/usr/bin/busybox python3 tests/test_ipv4_startup_probe.py -v
           python3 tests/test_ipv6_outbound.py -v
+          python3 tests/test_webrtc_block.py -v
+          python3 tests/test_game_partitions.py -v
           python3 tests/test_p1_regressions.py -v
           python3 tests/test_p2_regressions.py -v
           python3 tests/test_review_regressions.py -v
