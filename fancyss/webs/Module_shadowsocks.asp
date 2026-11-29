@@ -704,7 +704,6 @@ var db_fss = {};
 var dbus = {};
 var confs = {};
 var dns_log = {};
-var obj_node = {};
 var node_max = 0;
 var node_nu = 0;
 var ss_nodes = [];
@@ -2111,7 +2110,7 @@ function rollback_shunt_node_selection(prevNodeId) {
 	}
 	E("ssconf_basic_node").value = rollbackId;
 	var obj = ssconf_node2obj(rollbackId);
-	conf2obj(obj, 1);
+	conf2obj(obj);
 	verifyFields();
 	refresh_basic_method_width();
 	refresh_basic_input_width();
@@ -6865,6 +6864,7 @@ function get_dbus_data(cb) {
 					init_smartdns_dns_ui();
 					// generate node info (obj confs) for node table
 					generate_node_info();
+					init_global_form_options(db_ss);
 					// generate options for node select
 					refresh_options();
 					sync_shunt_state_from_dbus();
@@ -6914,7 +6914,7 @@ function get_dbus_data(cb) {
 		,timeout: 0
 	});
 }
-function conf2obj(obj, action) {
+function conf2obj(obj) {
 	//console.log(obj);
 	var _base64 = ["ss_basic_password", "ss_dnsmasq", "ss_wan_white_ip", "ss_wan_white_domain", "ss_wan_black_ip", "ss_wan_black_domain", "ss_online_links", "ss_basic_custom"];
 	for (var field in obj) {
@@ -6959,6 +6959,8 @@ function conf2obj(obj, action) {
 			}
 		}
 	}
+}
+function init_global_form_options(obj) {
 	if (E("ss_basic_status_mode") && typeof obj["ss_basic_status_mode"] == "undefined") {
 		E("ss_basic_status_mode").value = "serve";
 	}
@@ -6968,9 +6970,7 @@ function conf2obj(obj, action) {
 	if (E("ss_basic_proxy_ipv6_priority") && typeof obj["ss_basic_proxy_ipv6_priority"] == "undefined") {
 		E("ss_basic_proxy_ipv6_priority").value = "override";
 	}
-	if (typeof refresh_ipv6_node_options == "function") {
-		refresh_ipv6_node_options(obj["ss_basic_proxy_ipv6_node"]);
-	}
+	refresh_ipv6_node_options(obj["ss_basic_proxy_ipv6_node"] || "");
 	if (E("ss_basic_block_webrtc_action") && typeof obj["ss_basic_block_webrtc_action"] == "undefined") {
 		E("ss_basic_block_webrtc_action").value = "reject";
 	}
@@ -6980,37 +6980,20 @@ function conf2obj(obj, action) {
 	if (E("ss_basic_block_webrtc_ipv6") && typeof obj["ss_basic_block_webrtc_ipv6"] == "undefined") {
 		E("ss_basic_block_webrtc_ipv6").checked = true;
 	}
-	if (typeof refresh_webrtc_node_options == "function") {
-		refresh_webrtc_node_options(obj["ss_basic_block_webrtc_node"]);
-	}
+	refresh_webrtc_node_options(obj["ss_basic_block_webrtc_node"] || "");
 }
 function ssconf_node2obj(node_sel) {
-	obj_node = {};
+	var obj_node = {};
 	var forceShuntMode = (E("ss_basic_mode") && String(E("ss_basic_mode").value || "") == "7") || String(db_ss["ss_basic_mode"] || "") == "7";
-	if (get_node_storage_schema() == 2) {
-		var conf = confs[node_sel] || {};
-		var nodeFields = NODE_FIELD_REWRITE_LIST.filter(function(field) {
-			return !is_node_runtime_field(field);
-		});
-		for (var i = 0; i < nodeFields.length; i++) {
-			var baseField = nodeFields[i];
-			obj_node["ss_basic_" + baseField] = is_node_bool_field(baseField) ? "0" : "";
+	var schema2 = get_node_storage_schema() == 2;
+	var conf = confs[node_sel] || {};
+	for (var i = 0; i < NODE_FIELD_REWRITE_LIST.length; i++) {
+		var field = NODE_FIELD_REWRITE_LIST[i];
+		if (is_node_runtime_field(field)) {
+			continue;
 		}
-		for (var field in conf) {
-			if (field == "node" || field == "protoc" || field.indexOf("_") === 0 || is_node_runtime_field(field)) {
-				continue;
-			}
-			obj_node["ss_basic_" + field] = is_node_bool_field(field) ? (conf[field] || "0") : (conf[field] || "");
-		}
-	} else {
-		var nodeFields = NODE_FIELD_REWRITE_LIST.filter(function(field) {
-			return !is_node_runtime_field(field);
-		});
-		var p = "ssconf_basic";
-		for (var j = 0; j < nodeFields.length; j++) {
-			var legacyField = nodeFields[j];
-			obj_node["ss_basic_" + legacyField] = is_node_bool_field(legacyField) ? (db_ss[p + "_" + legacyField + "_" + node_sel] || "0") : (db_ss[p + "_" + legacyField + "_" + node_sel] || "");
-		}
+		var value = schema2 ? conf[field] : db_ss["ssconf_basic_" + field + "_" + node_sel];
+		obj_node["ss_basic_" + field] = value || (is_node_bool_field(field) ? "0" : "");
 	}
 	if (forceShuntMode) {
 		obj_node["ss_basic_mode"] = "7";
@@ -7027,7 +7010,7 @@ function ss_node_sel() {
 	}
 	E("ssconf_basic_node").value = node_sel;
 	var obj = ssconf_node2obj(node_sel);
-	conf2obj(obj, 1);
+	conf2obj(obj);
 	mainPanelNodeId = node_sel;
 	verifyFields();
 	refresh_basic_method_width();
@@ -9283,7 +9266,7 @@ function refresh_ipv6_node_options(preferredValue) {
 	}
 	var currentVal = (typeof preferredValue != "undefined" && preferredValue !== null)
 		? String(preferredValue)
-		: (sel.value || (typeof db_ss != "undefined" && db_ss["ss_basic_proxy_ipv6_node"] ? String(db_ss["ss_basic_proxy_ipv6_node"]) : ""));
+		: sel.value;
 	var nodes = (typeof get_shunt_supported_target_nodes == "function" && typeof ss_nodes != "undefined")
 		? get_shunt_supported_target_nodes()
 		: [];
@@ -9316,7 +9299,7 @@ function refresh_webrtc_node_options(preferredValue) {
 	}
 	var currentVal = (typeof preferredValue != "undefined" && preferredValue !== null)
 		? String(preferredValue)
-		: (sel.value || (typeof db_ss != "undefined" && db_ss["ss_basic_block_webrtc_node"] ? String(db_ss["ss_basic_block_webrtc_node"]) : ""));
+		: sel.value;
 	var nodes = (typeof get_shunt_supported_target_nodes == "function" && typeof ss_nodes != "undefined")
 		? get_shunt_supported_target_nodes()
 		: [];
