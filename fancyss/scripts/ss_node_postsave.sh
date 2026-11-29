@@ -64,6 +64,9 @@ $(printf '%s' "${ids_csv}" | tr ',' '\n' | sed '/^$/d')
 	if [ "${touched}" = "1" ];then
 		fss_sync_reference_identity_shadows >/dev/null 2>&1 || true
 		fss_shunt_sync_identity_shadows >/dev/null 2>&1 || true
+		if type fss_sync_chain_dialer_identity_shadows >/dev/null 2>&1; then
+			fss_sync_chain_dialer_identity_shadows >/dev/null 2>&1 || true
+		fi
 		fss_touch_node_config_ts >/dev/null 2>&1 || true
 		fss_touch_node_catalog_ts >/dev/null 2>&1 || true
 	fi

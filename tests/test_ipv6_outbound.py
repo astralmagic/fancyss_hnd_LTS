@@ -277,6 +277,7 @@ printf '%s' "${{FSS_IPV6_EXIT_SERVER_ADDR}}" > "{addr_file}"
                 "fss_shunt_emit_status_probe_route_rule",
                 "fss_shunt_host_from_url",
                 "fss_shunt_json_array_from_file",
+                "fss_shunt_emit_extra_outbounds_file",
                 "fss_shunt_emit_outbounds_json",
                 "fss_shunt_emit_routing_rule_line",
                 "fss_shunt_make_rule_tag",
@@ -681,7 +682,8 @@ echo 2:4:0 > "$FIREWALL_PROFILE"
 
     def test_optional_exit_cache_failure_preserves_main_and_special_rules(self):
         code = "\n".join(extract_shell_function(SHUNT_SH, name) for name in
-                         ["fss_shunt_prepare_outbound_cache", "fss_shunt_prune_runtime_targets_by_cache"])
+                         ["fss_shunt_prepare_target_chains",
+                          "fss_shunt_prepare_outbound_cache", "fss_shunt_prune_runtime_targets_by_cache"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "targets").write_text("")
@@ -693,6 +695,7 @@ fss_shunt_target_is_special() { return 1; }
 fss_shunt_get_webrtc_proxy_target() { :; }
 fss_shunt_get_ipv6_proxy_target() { echo 9; }
 fss_shunt_log() { :; }
+fss_chain_resolve_node_hops() { echo "$1"; }
 fss_shunt_try_prepare_webtest_outbounds() {
     grep -Fxq 9 "$1" && return 1
     grep -Fxq 1 "$1" || return 1
@@ -710,7 +713,8 @@ fss_shunt_prepare_outbound_cache 1
     def test_per_rule_ipv6_runtime_prepares_optional_targets(self):
         code = "\n".join(extract_shell_function(SHUNT_SH, name) for name in [
             "fss_shunt_rule_ipv6_requested", "fss_shunt_resolve_rule_ipv6_target",
-            "fss_shunt_prepare_runtime", "fss_shunt_prepare_outbound_cache",
+            "fss_shunt_prepare_runtime", "fss_shunt_prepare_target_chains",
+            "fss_shunt_prepare_outbound_cache",
             "fss_shunt_prune_runtime_targets_by_cache", "fss_shunt_rule_ipv6_tag",
         ])
         rules = json.dumps([
@@ -755,6 +759,7 @@ fss_shunt_materialize_rule_domains() { printf 'domain:%s.example\n' "$2" > "$4";
 fss_shunt_write_runtime_meta() { :; }
 fss_shunt_get_effective_default_target() { echo 1; }
 fss_shunt_get_webrtc_proxy_target() { :; }
+fss_chain_resolve_node_hops() { echo "$1"; }
 fss_shunt_try_prepare_webtest_outbounds() {
     rm -rf "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
     mkdir -p "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
@@ -1241,6 +1246,7 @@ reconcile_fail_closed_ipsets
                 "fss_shunt_inherited_ipv6_tag",
                 "fss_shunt_emit_routing_rule_line",
                 "fss_shunt_emit_routing_rules_json",
+                "fss_shunt_emit_extra_outbounds_file",
                 "fss_shunt_emit_outbounds_json",
                 "fss_shunt_build_xray_config",
             ]
@@ -1322,9 +1328,11 @@ fss_shunt_build_xray_config "{cfg}" "1"
 
     def test_ipv6_rule_target_recovers_after_transient_outbound_failure(self):
         code = "\n".join(extract_shell_function(SHUNT_SH, name) for name in [
+            "fss_shunt_prepare_target_chains",
             "fss_shunt_prepare_outbound_cache",
             "fss_shunt_prune_runtime_targets_by_cache",
             "fss_shunt_rule_ipv6_tag",
+            "fss_shunt_emit_extra_outbounds_file",
             "fss_shunt_emit_outbounds_json",
         ])
         with tempfile.TemporaryDirectory() as tmp:
@@ -1344,25 +1352,33 @@ fss_shunt_target_is_special() {{ return 1; }}
 fss_shunt_get_webrtc_proxy_target() {{ :; }}
 fss_shunt_get_ipv6_proxy_target() {{ :; }}
 fss_shunt_log() {{ :; }}
+fss_chain_resolve_node_hops() {{
+    echo "$1"
+    if [ "$1" = 9 ]; then echo 11; fi
+}}
 fss_shunt_try_prepare_webtest_outbounds() {{
     rm -rf "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
     mkdir -p "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
-    if [ "$FAIL_NODE_9" = "1" ] && grep -Fxq 9 "$1"; then
+    if [ "$FAIL_DIALER_11" = "1" ] && grep -Fxq 11 "$1"; then
         return 1
     fi
     while read -r id; do
         printf '{{"tag":"proxy%s"}}\n' "$id" > "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/${{id}}_outbounds.json"
     done < "$1"
 }}
-FAIL_NODE_9=1
+FAIL_DIALER_11=1
 fss_shunt_prepare_outbound_cache 1
 [ "$(fss_shunt_rule_ipv6_tag r_ai)" = reject ]
 ! fss_shunt_emit_outbounds_json 1 | grep -q '"proxy9"'
+test ! -s "$FSS_SHUNT_RUNTIME_DIR/chain_deps.txt"
 # Simulate cached runtime on next restart (targets.txt still missing 9, ipv6 file retains r_ai|9)
-FAIL_NODE_9=0
+FAIL_DIALER_11=0
 fss_shunt_prepare_outbound_cache 1
 [ "$(fss_shunt_rule_ipv6_tag r_ai)" = proxy9 ]
-fss_shunt_emit_outbounds_json 1 | grep -q '"proxy9"'
+fss_shunt_emit_outbounds_json 1 > "$FSS_SHUNT_RUNTIME_DIR/emitted"
+grep -q '"proxy9"' "$FSS_SHUNT_RUNTIME_DIR/emitted"
+grep -q '"proxy11"' "$FSS_SHUNT_RUNTIME_DIR/emitted"
+test "$(cat "$FSS_SHUNT_RUNTIME_DIR/chain_deps.txt")" = 11
 """
             subprocess.run(["sh", "-ec", script], check=True)
 
@@ -1389,6 +1405,7 @@ if apply_ss; then exit 1; fi
         subscribe = ROOT / "fancyss/scripts/ss_node_subscribe.sh"
         code = "\n".join(extract_shell_function(subscribe, name) for name in [
             "sub_parse_shunt_rule_fields",
+            "sub_reconcile_chain_dialer_references",
             "sub_apply_shunt_reference_rewrite",
         ])
         rules = json.dumps([

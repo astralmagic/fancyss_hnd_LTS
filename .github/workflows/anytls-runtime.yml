@@ -30,6 +30,7 @@ jobs:
             /fancyss/res/shunt_manifest.json.js
             /fancyss/res/ss-menu.js
             /binaries/Makefile
+            /binaries/sub-tool/sub-tool-v0.1.18-linux-x86_64
             /binaries/tuic-client/get_latest.sh
             /binaries/tuic-client/latest.txt
             /binaries/smartdns/get_smartdns.sh

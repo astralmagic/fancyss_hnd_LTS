@@ -370,6 +370,28 @@ GET_SWITCH_NAME(){
 	fi
 }
 
+GET_CHAIN_PROXY_DESC(){
+	local cur_id="${CURR_NODE_ID:-${ssconf_basic_node:-}}"
+	local label=""
+	[ -n "${cur_id}" ] || { echo "未启用"; return 0; }
+	if type fss_node_get_dialer_proxy_meta >/dev/null 2>&1 && fss_node_get_dialer_proxy_meta "${cur_id}" >/dev/null 2>&1; then
+		if [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+			echo "⚠️异常（前置代理「${FSS_NODE_DIALER_PROXY_NAME:-未知}」已失效）"
+			return 0
+		fi
+		if [ -n "${FSS_NODE_DIALER_PROXY}" ]; then
+			label="$(fss_chain_format_path_label "${cur_id}" 2>/dev/null)" || label="#${cur_id} -> #${FSS_NODE_DIALER_PROXY}"
+			echo "已启用（${label}）"
+			return 0
+		fi
+	fi
+	if type fss_node_has_custom_multi_outbounds >/dev/null 2>&1 && fss_node_has_custom_multi_outbounds "${cur_id}"; then
+		echo "已启用（自定义多出站JSON）"
+		return 0
+	fi
+	echo "未启用"
+}
+
 GET_IPV6_PROXY_DESC(){
 	if [ "${ss_basic_proxy_ipv6}" != "1" ];then
 		echo "关闭"
@@ -998,6 +1020,7 @@ check_status() {
 	echo "🟠 当前节点ID：${CURR_NODE_ID}"
 	echo "🟠 当前节点：$(GET_CURRENT_NODE_NAME)"
 	echo "🟠 节点类型：$(GET_CURRENT_NODE_TYPE)"
+	echo "🟠 链式代理：$(GET_CHAIN_PROXY_DESC)"
 	echo "🟠 程序核心：$(GET_PROXY_TOOL)"
 	echo "🟠 DNS方案：$(GET_DNS_PLAN_NAME)"
 	echo "🟠 DNS劫持：$(GET_SWITCH_NAME "${ss_basic_dns_hijack}")"

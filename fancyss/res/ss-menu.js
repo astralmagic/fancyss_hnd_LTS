@@ -1083,6 +1083,17 @@ function openssHint(itemNum, flag) {
 		statusmenu += "5. <b>同时处理 IPv6</b>：选择「通过节点转发」且开启「IPv6 代理」时同步走 IPv6 TPROXY 转发；若未开启「IPv6 代理」，则 IPv6 自动回退为直接拦截，防止原生 IPv6 泄漏。";
 		statusmenu += "</div>";
 		_caption = "说明：";
+	} else if (itemNum == 158) {
+		width = "720px";
+		statusmenu = "<div style='padding-left:16px;padding-right:16px;line-height:1.6'>";
+		statusmenu += "<b>前置代理（链式代理 / dialerProxy）：</b><br /><br />";
+		statusmenu += "1. <b>工作原理</b>：为当前落地节点指定一个前置代理节点，路由器先连接前置代理（中转），再经由前置代理隧道连接当前落地节点，支持多层多跳串联（最多 8 跳）。<br /><br />";
+		statusmenu += "2. <b>支持范围</b>：基于 Xray-core 原生 <code>sockopt.dialerProxy</code> 实现，仅支持 Xray 原生协议节点互链（SS 无 TLS-obfs / VMess / VLESS / Trojan / Hysteria2 / 自定义 Xray·V2Ray JSON）。普通单节点模式、Xray 分流模式（含热重载）与 Web 落地延迟测速均自动生效。<br /><br />";
+		statusmenu += "3. <b>自定义 JSON 多出站</b>：在 V2Ray / Xray 自定义 JSON 中可直接编写多个 <code>outbounds</code> 并使用 <code>dialerProxy</code> 或 <code>proxySettings.tag</code> 串联，插件会完整保留所有出站并在分流模式下自动做 tag 命名空间隔离。<br /><br />";
+		statusmenu += "4. <b>Clash 订阅支持</b>：在线订阅或本地上传 Clash YAML 时，会自动识别并绑定 <code>dialer-proxy</code> 字段；订阅更新后会基于节点身份（identity）自动重映射前置节点。<br /><br />";
+		statusmenu += "5. <b>安全优先（Fail-Closed）</b>：当前置代理被删除、订阅更新失配、协议不支持或配置成环路时，插件会明确报错并拒绝启动/生效，绝不悄悄降级为直连落地节点以防暴露真实 IP。";
+		statusmenu += "</div>";
+		_caption = "说明：";
 	}
 	return overlib(statusmenu, OFFSETX, 30, OFFSETY, 10, RIGHT, STICKY, WIDTH, 'width', CAPTION, _caption, CLOSETITLE, '');
 

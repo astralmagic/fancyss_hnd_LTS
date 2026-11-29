@@ -3499,11 +3499,30 @@ fss_pick_jq_bin() {
 }
 
 fss_list_node_server_hosts_slow() {
-	local node_id="" host="" endpoint="" node_ids=""
+	local node_id="" host="" endpoint="" node_ids="" node_type="" use_json="" json_text="" extra_hosts=""
 	node_ids="$(fss_list_node_ids)" || return 1
 	while IFS= read -r node_id
 	do
 		[ -n "${node_id}" ] || continue
+		node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || node_type=""
+		extra_hosts=""
+		if [ "${node_type}" = "3" ]; then
+			use_json="$(fss_get_node_field_plain "${node_id}" "v2ray_use_json" 2>/dev/null)" || use_json="0"
+			if [ "${use_json}" = "1" ]; then
+				json_text="$(fss_get_node_field_plain "${node_id}" "v2ray_json" 2>/dev/null)" || json_text=""
+				extra_hosts="$(fss_extract_xray_like_all_server_hosts_from_json_text "${json_text}" 2>/dev/null)" || extra_hosts=""
+			fi
+		elif [ "${node_type}" = "4" ]; then
+			use_json="$(fss_get_node_field_plain "${node_id}" "xray_use_json" 2>/dev/null)" || use_json="0"
+			if [ "${use_json}" = "1" ]; then
+				json_text="$(fss_get_node_field_plain "${node_id}" "xray_json" 2>/dev/null)" || json_text=""
+				extra_hosts="$(fss_extract_xray_like_all_server_hosts_from_json_text "${json_text}" 2>/dev/null)" || extra_hosts=""
+			fi
+		fi
+		if [ -n "${extra_hosts}" ]; then
+			printf '%s\n' "${extra_hosts}"
+			continue
+		fi
 		endpoint="$(fss_get_node_server_host_port "${node_id}")" || return 1
 		host="$(printf '%s\n' "${endpoint}" | sed -n '1p')"
 		[ -n "${host}" ] || continue
@@ -3524,16 +3543,30 @@ fss_list_node_server_hosts_v2_fast() {
 			else
 				(try fromjson catch {})
 			end;
-		def xray_like_host($root):
-			($root.outbound // ($root.outbounds[0] // {})) as $ob
-			| ($ob.protocol // "") as $protocol
+		def xray_outbound_hosts($ob):
+			($ob.protocol // "") as $protocol
 			| if ($protocol == "vmess" or $protocol == "vless") then
-				($ob.settings.vnext[0].address // $ob.settings.address // "")
-			elif ($protocol == "socks" or $protocol == "shadowsocks" or $protocol == "trojan") then
-				($ob.settings.servers[0].address // $ob.settings.address // "")
+				[($ob.settings.vnext[]?.address // empty), ($ob.settings.address // empty)]
+			elif ($protocol == "socks" or $protocol == "shadowsocks" or $protocol == "trojan" or $protocol == "http") then
+				[($ob.settings.servers[]?.address // empty), ($ob.settings.address // empty)]
+			elif ($protocol == "hysteria" or $protocol == "hysteria2" or $protocol == "wireguard") then
+				[($ob.settings.address // empty), ($ob.settings.peers[]?.endpoint // empty | sub(":[^:]+$"; "") | sub("^\\["; "") | sub("\\]$"; ""))]
 			else
-				""
-			end;
+				[]
+			end
+			| map(select(type == "string" and length > 0));
+		def xray_like_hosts($root):
+			(
+				if ($root | type) != "object" then
+					[]
+				elif ($root.outbounds | type) == "array" and (($root.outbounds | length) > 0) then
+					[$root.outbounds[] | xray_outbound_hosts(.)[]]
+				elif ($root.outbound | type) == "object" then
+					xray_outbound_hosts($root.outbound)
+				else
+					[]
+				end
+			) | unique;
 		def tuic_host:
 			if . == "" then
 				""
@@ -3542,43 +3575,44 @@ fss_list_node_server_hosts_v2_fast() {
 			else
 				sub(":.*$"; "")
 			end;
-		def node_host:
+		def node_hosts:
 			(.type // "") as $type
 			| if ($type == "0" or $type == "1" or $type == "5") then
-				(.server // "")
+				[(.server // "")]
 			elif $type == "6" then
-				(.naive_server // "")
+				[(.naive_server // "")]
 			elif $type == "8" then
-				(.hy2_server // "")
+				[(.hy2_server // "")]
 			elif $type == "9" then
-				(.anytls_server // "")
+				[(.anytls_server // "")]
 			elif $type == "3" then
 				if (.v2ray_use_json // "0") == "1" then
-					(.v2ray_json | parse_embedded_json | xray_like_host(.))
+					(.v2ray_json | parse_embedded_json | xray_like_hosts(.))
 				else
-					(.server // "")
+					[(.server // "")]
 				end
 			elif $type == "4" then
 				if (.xray_use_json // "0") == "1" then
-					(.xray_json | parse_embedded_json | xray_like_host(.))
+					(.xray_json | parse_embedded_json | xray_like_hosts(.))
 				else
-					(.server // "")
+					[(.server // "")]
 				end
 			elif $type == "7" then
-				(.tuic_json | parse_embedded_json | .relay.server // "" | tuic_host)
+				[(.tuic_json | parse_embedded_json | .relay.server // "" | tuic_host)]
 			else
-				(.server // "")
-			end;
+				[(.server // "")]
+			end
+			| map(select(type == "string" and length > 0));
 		($order | split(",") | map(select(length > 0)) | unique) as $ids
 		| ($ids | map({key: ., value: true}) | from_entries) as $wanted
 		| reduce inputs as $line ({};
 			if $line == "!read_error" then error("DBus node list failed")
 			else ([$line | capture("^fss_node_(?<id>[0-9]+)=(?<blob>.*)$")][0]) as $row
 			| if $row != null and $wanted[$row.id] then
-				.[$row.id] = ($row.blob | @base64d | fromjson | node_host)
+				.[$row.id] = ($row.blob | @base64d | fromjson | node_hosts)
 			  else . end
 			end)
-		| if keys == $ids then .[] else error("incomplete node list") end
+		| if keys == $ids then (.[] | .[]) else error("incomplete node list") end
 	' 2>/dev/null
 }
 
@@ -4796,5 +4830,550 @@ fss_restore_native_backup_v2() {
 	echo_date "节点恢复完成：${restored_nodes}个节点。"
 
 	rm -rf "${tmp_dir}"
+	return 0
+}
+
+# ==============================================================================
+# Chained Proxy (dialerProxy) & Multi-Outbound Custom JSON Helpers
+# ==============================================================================
+
+fss_extract_xray_like_all_server_hosts_from_json_text() {
+	local json_text="$1"
+	local jq_bin=""
+
+	[ -n "${json_text}" ] || return 0
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	printf '%s' "${json_text}" | "${jq_bin}" -r '
+		def outbound_hosts($ob):
+			($ob.protocol // "") as $protocol
+			| if ($protocol == "vmess" or $protocol == "vless") then
+				[($ob.settings.vnext[]?.address // empty), ($ob.settings.address // empty)]
+			elif ($protocol == "socks" or $protocol == "shadowsocks" or $protocol == "trojan" or $protocol == "http") then
+				[($ob.settings.servers[]?.address // empty), ($ob.settings.address // empty)]
+			elif ($protocol == "hysteria" or $protocol == "hysteria2" or $protocol == "wireguard") then
+				[($ob.settings.address // empty), ($ob.settings.peers[]?.endpoint // empty | sub(":[^:]+$"; "") | sub("^\\["; "") | sub("\\]$"; ""))]
+			else
+				[]
+			end
+			| map(select(type == "string" and length > 0));
+		if type != "object" then
+			empty
+		elif (.outbounds | type) == "array" and ((.outbounds | length) > 0) then
+			[.outbounds[] | outbound_hosts(.)[]] | unique | .[]
+		elif (.outbound | type) == "object" then
+			outbound_hosts(.outbound) | unique | .[]
+		else
+			empty
+		end
+	' 2>/dev/null
+}
+
+fss_node_exists() {
+	local node_id="$1"
+
+	[ -n "${node_id}" ] || return 1
+	if [ "$(fss_detect_storage_schema)" = "2" ]; then
+		[ -n "$(dbus get "fss_node_${node_id}" 2>/dev/null)" ]
+	else
+		[ -n "$(dbus get "ssconf_basic_name_${node_id}" 2>/dev/null)" ] || [ -n "$(dbus get "ssconf_basic_type_${node_id}" 2>/dev/null)" ]
+	fi
+}
+
+fss_node_is_xray_chain_supported() {
+	local node_id="$1"
+	local node_type=""
+	local ss_obfs=""
+
+	[ -n "${node_id}" ] || return 1
+	fss_node_exists "${node_id}" || return 1
+	node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || return 1
+	case "${node_type}" in
+	0)
+		ss_obfs="$(fss_get_node_field_plain "${node_id}" "ss_obfs" 2>/dev/null)" || ss_obfs=""
+		[ "${ss_obfs}" != "tls" ] && return 0
+		return 1
+		;;
+	3|4|5|8)
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+fss_node_get_dialer_proxy_meta() {
+	local node_id="$1"
+	local schema=""
+	local node_json=""
+	local jq_bin=""
+	local sep=""
+	local packed=""
+
+	FSS_NODE_DIALER_PROXY=""
+	FSS_NODE_DIALER_PROXY_IDENTITY=""
+	FSS_NODE_DIALER_PROXY_NAME=""
+	FSS_NODE_DIALER_PROXY_UNRESOLVED=""
+
+	[ -n "${node_id}" ] || return 1
+	schema="$(fss_detect_storage_schema)" || return 1
+	if [ "${schema}" = "2" ]; then
+		node_json="$(fss_v2_get_node_json_by_id "${node_id}" 2>/dev/null)" || return 1
+		[ -n "${node_json}" ] || return 1
+		jq_bin="$(fss_pick_jq_bin)" || return 1
+		sep="$(printf '\037')"
+		packed="$(printf '%s' "${node_json}" | "${jq_bin}" -r '[
+			(._dialer_proxy // "" | tostring),
+			(._dialer_proxy_identity // "" | tostring),
+			(._dialer_proxy_name // "" | tostring),
+			(if (._clash_dialer_proxy_raw // "") != "" then "1" else (._dialer_proxy_unresolved // "" | tostring) end)
+		] | join("\u001f")' 2>/dev/null)" || return 1
+		IFS="${sep}" read -r FSS_NODE_DIALER_PROXY FSS_NODE_DIALER_PROXY_IDENTITY FSS_NODE_DIALER_PROXY_NAME FSS_NODE_DIALER_PROXY_UNRESOLVED <<-EOF
+${packed}
+EOF
+	else
+		FSS_NODE_DIALER_PROXY="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy" 2>/dev/null)" || return 1
+		FSS_NODE_DIALER_PROXY_IDENTITY="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_identity" 2>/dev/null)" || return 1
+		FSS_NODE_DIALER_PROXY_NAME="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_name" 2>/dev/null)" || return 1
+		FSS_NODE_DIALER_PROXY_UNRESOLVED="$(fss_get_node_field_plain "${node_id}" "_dialer_proxy_unresolved" 2>/dev/null)" || return 1
+	fi
+	return 0
+}
+
+fss_node_has_custom_multi_outbounds() {
+	local node_id="$1"
+	local node_type=""
+	local use_json=""
+	local json_text=""
+	local jq_bin=""
+	local count="0"
+
+	[ -n "${node_id}" ] || return 1
+	node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || return 1
+	if [ "${node_type}" = "3" ]; then
+		use_json="$(fss_get_node_field_plain "${node_id}" "v2ray_use_json" 2>/dev/null)" || return 1
+		[ "${use_json}" = "1" ] || return 1
+		json_text="$(fss_get_node_field_plain "${node_id}" "v2ray_json" 2>/dev/null)" || return 1
+	elif [ "${node_type}" = "4" ]; then
+		use_json="$(fss_get_node_field_plain "${node_id}" "xray_use_json" 2>/dev/null)" || return 1
+		[ "${use_json}" = "1" ] || return 1
+		json_text="$(fss_get_node_field_plain "${node_id}" "xray_json" 2>/dev/null)" || return 1
+	else
+		return 1
+	fi
+	[ -n "${json_text}" ] || return 1
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	count="$(printf '%s' "${json_text}" | "${jq_bin}" -r 'if (.outbounds | type) == "array" then (.outbounds | length) else 0 end' 2>/dev/null)" || count="0"
+	case "${count}" in
+	""|*[!0-9]*)
+		return 1
+		;;
+	esac
+	[ "${count}" -gt 1 ]
+}
+
+fss_node_needs_chain_processing() {
+	local node_id="$1"
+	[ -n "${node_id}" ] || return 1
+	fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 1
+	if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+		return 0
+	fi
+	fss_node_has_custom_multi_outbounds "${node_id}" && return 0
+	return 1
+}
+
+fss_chain_resolve_node_hops() {
+	local start_id="$1"
+	local max_hops="${2:-8}"
+	local cur_id="${start_id}"
+	local visited=" "
+	local hops=""
+	local depth=0
+	local next_id=""
+	local unresolved=""
+	local next_name=""
+	local cur_name=""
+	local cur_type=""
+	local has_any_chain="0"
+
+	FSS_CHAIN_ERROR_CODE=""
+	FSS_CHAIN_ERROR_REASON=""
+	FSS_CHAIN_RESOLVED_HOPS=""
+
+	[ -n "${start_id}" ] || {
+		FSS_CHAIN_ERROR_CODE="missing_start"
+		FSS_CHAIN_ERROR_REASON="未指定待解析的节点ID"
+		return 1
+	}
+	if ! fss_node_exists "${start_id}"; then
+		FSS_CHAIN_ERROR_CODE="missing_node"
+		FSS_CHAIN_ERROR_REASON="节点 #${start_id} 不存在"
+		return 1
+	fi
+
+	while [ -n "${cur_id}" ]
+	do
+		case "${visited}" in
+		*" ${cur_id} "*)
+			cur_name="$(fss_get_node_field_plain "${cur_id}" "name" 2>/dev/null)"
+			FSS_CHAIN_ERROR_CODE="cycle"
+			FSS_CHAIN_ERROR_REASON="检测到链式代理环路：节点 #${cur_id}${cur_name:+（${cur_name}）} 被重复引用"
+			return 1
+			;;
+		esac
+		depth=$((depth + 1))
+		if [ "${depth}" -gt "${max_hops}" ]; then
+			FSS_CHAIN_ERROR_CODE="max_depth"
+			FSS_CHAIN_ERROR_REASON="链式代理跳数超过上限（最多 ${max_hops} 跳）"
+			return 1
+		fi
+		visited="${visited}${cur_id} "
+		if [ -n "${hops}" ]; then
+			hops="${hops}
+${cur_id}"
+		else
+			hops="${cur_id}"
+		fi
+
+		fss_node_get_dialer_proxy_meta "${cur_id}" || {
+			FSS_CHAIN_ERROR_CODE="read_failed"
+			FSS_CHAIN_ERROR_REASON="读取节点 #${cur_id} 的前置代理元数据失败"
+			return 1
+		}
+		next_id="${FSS_NODE_DIALER_PROXY}"
+		unresolved="${FSS_NODE_DIALER_PROXY_UNRESOLVED}"
+		next_name="${FSS_NODE_DIALER_PROXY_NAME}"
+
+		if [ "${unresolved}" = "1" ]; then
+			cur_name="$(fss_get_node_field_plain "${cur_id}" "name" 2>/dev/null)"
+			FSS_CHAIN_ERROR_CODE="unresolved"
+			FSS_CHAIN_ERROR_REASON="节点 #${cur_id}${cur_name:+（${cur_name}）} 的前置代理${next_name:+「${next_name}」}已失效或无法解析，为防止直连暴露真实IP已拒绝生效"
+			return 1
+		fi
+
+		if [ -n "${next_id}" ]; then
+			has_any_chain="1"
+			if ! fss_node_is_xray_chain_supported "${cur_id}"; then
+				cur_name="$(fss_get_node_field_plain "${cur_id}" "name" 2>/dev/null)"
+				cur_type="$(fss_get_node_field_plain "${cur_id}" "type" 2>/dev/null)"
+				FSS_CHAIN_ERROR_CODE="unsupported_protocol"
+				FSS_CHAIN_ERROR_REASON="节点 #${cur_id}${cur_name:+（${cur_name}）}（type=${cur_type}）不是 Xray 原生支持协议（或启用了 SS tls obfs），不支持链式代理"
+				return 1
+			fi
+			if ! fss_node_exists "${next_id}"; then
+				cur_name="$(fss_get_node_field_plain "${cur_id}" "name" 2>/dev/null)"
+				FSS_CHAIN_ERROR_CODE="missing_dialer"
+				FSS_CHAIN_ERROR_REASON="节点 #${cur_id}${cur_name:+（${cur_name}）} 配置的前置代理节点 #${next_id}${next_name:+（${next_name}）} 不存在，为防止直连暴露真实IP已拒绝生效"
+				return 1
+			fi
+			if ! fss_node_is_xray_chain_supported "${next_id}"; then
+				next_name="$(fss_get_node_field_plain "${next_id}" "name" 2>/dev/null)"
+				cur_type="$(fss_get_node_field_plain "${next_id}" "type" 2>/dev/null)"
+				FSS_CHAIN_ERROR_CODE="unsupported_protocol"
+				FSS_CHAIN_ERROR_REASON="前置代理节点 #${next_id}${next_name:+（${next_name}）}（type=${cur_type}）不是 Xray 原生支持协议（或启用了 SS tls obfs），不支持作为链式代理前置节点"
+				return 1
+			fi
+			cur_id="${next_id}"
+		else
+			if [ "${has_any_chain}" = "1" ] && ! fss_node_is_xray_chain_supported "${cur_id}"; then
+				cur_name="$(fss_get_node_field_plain "${cur_id}" "name" 2>/dev/null)"
+				cur_type="$(fss_get_node_field_plain "${cur_id}" "type" 2>/dev/null)"
+				FSS_CHAIN_ERROR_CODE="unsupported_protocol"
+				FSS_CHAIN_ERROR_REASON="前置代理节点 #${cur_id}${cur_name:+（${cur_name}）}（type=${cur_type}）不支持 Xray 链式代理"
+				return 1
+			fi
+			break
+		fi
+	done
+
+	FSS_CHAIN_RESOLVED_HOPS="${hops}"
+	printf '%s\n' "${hops}"
+	return 0
+}
+
+fss_chain_format_path_label() {
+	local start_id="$1"
+	local hops=""
+	local hop_id=""
+	local hop_name=""
+	local label=""
+
+	hops="$(fss_chain_resolve_node_hops "${start_id}" 2>/dev/null)" || return 1
+	while IFS= read -r hop_id
+	do
+		[ -n "${hop_id}" ] || continue
+		hop_name="$(fss_get_node_field_plain "${hop_id}" "name" 2>/dev/null)"
+		if [ -n "${label}" ]; then
+			label="${label} -> #${hop_id}${hop_name:+（${hop_name}）}"
+		else
+			label="#${hop_id}${hop_name:+（${hop_name}）}"
+		fi
+	done <<-EOF
+${hops}
+EOF
+	printf '%s\n' "${label}"
+}
+
+fss_chain_collect_all_server_hosts() {
+	local start_id="$1"
+	local hops=""
+	local hop_id=""
+	local node_type=""
+	local use_json=""
+	local json_text=""
+	local endpoint=""
+	local host=""
+	local raw_hosts=""
+
+	hops="$(fss_chain_resolve_node_hops "${start_id}" 2>/dev/null)" || hops="${start_id}"
+	while IFS= read -r hop_id
+	do
+		[ -n "${hop_id}" ] || continue
+		node_type="$(fss_get_node_field_plain "${hop_id}" "type" 2>/dev/null)" || continue
+		if [ "${node_type}" = "3" ]; then
+			use_json="$(fss_get_node_field_plain "${hop_id}" "v2ray_use_json" 2>/dev/null)" || use_json="0"
+			if [ "${use_json}" = "1" ]; then
+				json_text="$(fss_get_node_field_plain "${hop_id}" "v2ray_json" 2>/dev/null)" || json_text=""
+				raw_hosts="${raw_hosts}
+$(fss_extract_xray_like_all_server_hosts_from_json_text "${json_text}" 2>/dev/null)"
+				continue
+			fi
+		elif [ "${node_type}" = "4" ]; then
+			use_json="$(fss_get_node_field_plain "${hop_id}" "xray_use_json" 2>/dev/null)" || use_json="0"
+			if [ "${use_json}" = "1" ]; then
+				json_text="$(fss_get_node_field_plain "${hop_id}" "xray_json" 2>/dev/null)" || json_text=""
+				raw_hosts="${raw_hosts}
+$(fss_extract_xray_like_all_server_hosts_from_json_text "${json_text}" 2>/dev/null)"
+				continue
+			fi
+		fi
+		endpoint="$(fss_get_node_server_host_port "${hop_id}" 2>/dev/null)" || continue
+		host="$(printf '%s\n' "${endpoint}" | sed -n '1p')"
+		[ -n "${host}" ] && raw_hosts="${raw_hosts}
+${host}"
+	done <<-EOF
+${hops}
+EOF
+	printf '%s\n' "${raw_hosts}" | sed '/^$/d' | grep -Ev '^(127\.|::1$|localhost$)' | awk '!seen[$0]++'
+}
+
+fss_xray_inject_dialer_proxy_to_outbound_file() {
+	local out_file="$1"
+	local dialer_tag="$2"
+	local overwrite="${3:-0}"
+	local jq_bin=""
+	local tmp_file=""
+
+	[ -s "${out_file}" ] || return 1
+	[ -n "${dialer_tag}" ] || return 0
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	tmp_file="${out_file}.dp.$$"
+	if ! "${jq_bin}" --arg dp "${dialer_tag}" --arg ow "${overwrite}" '
+		if type == "object" then
+			(.streamSettings.sockopt.dialerProxy // "") as $cur_dp
+			| if ((.proxySettings.tag // "") == "")
+				and ((.protocol // "") != "freedom")
+				and ((.protocol // "") != "blackhole")
+				and ((.protocol // "") != "dns")
+				and ($cur_dp == "" or $ow == "1" or ($cur_dp | test("^proxy[0-9]+$"))) then
+				.streamSettings = ((.streamSettings // {}) | if type == "object" then . else {} end)
+				| .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | if type == "object" then . else {} end) + {"dialerProxy": $dp})
+			else
+				.
+			end
+		else
+			.
+		end
+	' "${out_file}" > "${tmp_file}" 2>/dev/null; then
+		rm -f "${tmp_file}" >/dev/null 2>&1
+		return 1
+	fi
+	mv -f "${tmp_file}" "${out_file}"
+}
+
+fss_xray_clear_external_dialer_proxy_from_outbound_file() {
+	local out_file="$1"
+	local jq_bin=""
+	local tmp_file=""
+
+	[ -s "${out_file}" ] || return 2
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	if ! "${jq_bin}" -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+$")' "${out_file}" >/dev/null 2>&1; then
+		return 2
+	fi
+	tmp_file="${out_file}.clrdp.$$"
+	if ! "${jq_bin}" '
+		del(.streamSettings.sockopt.dialerProxy)
+		| if (.streamSettings.sockopt | type) == "object" and ((.streamSettings.sockopt | length) == 0) then
+			del(.streamSettings.sockopt)
+		  else . end
+	' "${out_file}" > "${tmp_file}" 2>/dev/null; then
+		rm -f "${tmp_file}" >/dev/null 2>&1
+		return 1
+	fi
+	mv -f "${tmp_file}" "${out_file}"
+	return 0
+}
+
+fss_xray_json_extract_namespaced_outbounds() {
+	local json_file="$1"
+	local main_tag="$2"
+	local main_out_file="$3"
+	local extra_out_file="$4"
+	local dialer_tag="${5:-}"
+	local main_addr_override="${6:-}"
+	local jq_bin=""
+	local normalized_file=""
+
+	[ -s "${json_file}" ] || return 1
+	[ -n "${main_tag}" ] || main_tag="proxy"
+	[ -n "${main_out_file}" ] || return 1
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	normalized_file="${main_out_file}.norm.$$"
+
+	if ! "${jq_bin}" \
+		--arg main_tag "${main_tag}" \
+		--arg dp "${dialer_tag}" \
+		--arg main_addr "${main_addr_override}" '
+		def raw_list:
+			if type != "object" then
+				[]
+			elif (.outbounds | type) == "array" and ((.outbounds | length) > 0) then
+				.outbounds
+			elif (.outbound | type) == "object" then
+				[.outbound]
+			else
+				[]
+			end
+			| map(select(type == "object" and (keys | length) > 0));
+		def sanitize_tag($t):
+			($t | tostring | gsub("[^A-Za-z0-9._-]"; "_"));
+		def patch_ob_addr($ob; $addr):
+			if $addr == "" then
+				$ob
+			else
+				($ob.protocol // "") as $protocol
+				| if ($protocol == "vmess" or $protocol == "vless") and (($ob.settings.vnext | type) == "array") and (($ob.settings.vnext | length) > 0) then
+					($ob | .settings.vnext[0].address = $addr)
+				elif ($protocol == "socks" or $protocol == "shadowsocks" or $protocol == "trojan" or $protocol == "http") and (($ob.settings.servers | type) == "array") and (($ob.settings.servers | length) > 0) then
+					($ob | .settings.servers[0].address = $addr)
+				elif ($protocol == "hysteria" or $protocol == "hysteria2") and (($ob.settings | type) == "object") then
+					($ob | .settings.address = $addr)
+				else
+					$ob
+				end
+			end;
+		def rewrite_refs($ob; $tag_map):
+			($ob.streamSettings.sockopt.dialerProxy // "") as $old_dp
+			| ($ob.proxySettings.tag // "") as $old_ps
+			| $ob
+			| (if ($old_dp != "" and ($tag_map | has($old_dp))) then
+				.streamSettings.sockopt.dialerProxy = $tag_map[$old_dp]
+			  else . end)
+			| (if ($old_ps != "" and ($tag_map | has($old_ps))) then
+				.proxySettings.tag = $tag_map[$old_ps]
+			  else . end);
+		def apply_external_dp($ob; $ext_dp):
+			if $ext_dp == "" then
+				$ob
+			elif (($ob.protocol // "") == "freedom" or ($ob.protocol // "") == "blackhole" or ($ob.protocol // "") == "dns") then
+				$ob
+			elif (($ob.streamSettings.sockopt.dialerProxy // "") != "" or ($ob.proxySettings.tag // "") != "") then
+				$ob
+			else
+				($ob
+					| .streamSettings = ((.streamSettings // {}) | if type == "object" then . else {} end)
+					| .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | if type == "object" then . else {} end) + {"dialerProxy": $ext_dp}))
+			end;
+		raw_list as $list
+		| if ($list | length) == 0 then
+			error("no outbounds in custom json")
+		  else
+			(
+				reduce range(1; ($list | length)) as $i ({};
+					($list[$i].tag // "") as $orig
+					| if $orig != "" then
+						.[$orig] = ($main_tag + "__c" + ($i | tostring) + "_" + sanitize_tag($orig))
+					  else . end
+				)
+			) as $tag_map
+			| [
+				range(0; ($list | length)) as $i
+				| $list[$i] as $ob
+				| (if $i == 0 then
+					($ob | .tag = $main_tag)
+					| (if ($list | length) == 1 then patch_ob_addr(.; $main_addr) else . end)
+				  else
+					($ob.tag // "") as $orig
+					| ($ob | .tag = (if $orig != "" and ($tag_map | has($orig)) then $tag_map[$orig] else ($main_tag + "__c" + ($i | tostring)) end))
+				  end)
+				| rewrite_refs(.; $tag_map)
+				| apply_external_dp(.; $dp)
+			]
+		  end
+	' "${json_file}" > "${normalized_file}" 2>/dev/null; then
+		rm -f "${normalized_file}" >/dev/null 2>&1
+		return 1
+	fi
+
+	if ! "${jq_bin}" '.[0]' "${normalized_file}" > "${main_out_file}" 2>/dev/null; then
+		rm -f "${normalized_file}" >/dev/null 2>&1
+		return 1
+	fi
+
+	if [ -n "${extra_out_file}" ]; then
+		if "${jq_bin}" -e 'length > 1' "${normalized_file}" >/dev/null 2>&1; then
+			"${jq_bin}" '.[1:]' "${normalized_file}" > "${extra_out_file}" 2>/dev/null || {
+				rm -f "${normalized_file}" "${extra_out_file}" >/dev/null 2>&1
+				return 1
+			}
+		else
+			rm -f "${extra_out_file}" >/dev/null 2>&1
+		fi
+	fi
+
+	rm -f "${normalized_file}" >/dev/null 2>&1
+	return 0
+}
+
+fss_sync_chain_dialer_identity_shadows() {
+	local node_id=""
+	local node_json=""
+	local jq_bin=""
+	local dialer_id=""
+	local cur_ident=""
+	local target_ident=""
+	local target_name=""
+	local updated_json=""
+	local node_ids=""
+
+	[ "$(fss_detect_storage_schema)" = "2" ] || return 0
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	node_ids="$(fss_list_node_ids 2>/dev/null)" || return 0
+	while IFS= read -r node_id
+	do
+		[ -n "${node_id}" ] || continue
+		fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || continue
+		dialer_id="${FSS_NODE_DIALER_PROXY}"
+		[ -n "${dialer_id}" ] || continue
+		if fss_node_exists "${dialer_id}"; then
+			target_ident="$(fss_get_node_identity_by_id "${dialer_id}" 2>/dev/null)" || target_ident=""
+			target_name="$(fss_get_node_field_plain "${dialer_id}" "name" 2>/dev/null)" || target_name=""
+			if [ "${target_ident}" != "${FSS_NODE_DIALER_PROXY_IDENTITY}" ] || [ "${target_name}" != "${FSS_NODE_DIALER_PROXY_NAME}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+				node_json="$(fss_v2_get_node_json_by_id "${node_id}" 2>/dev/null)" || continue
+				updated_json="$(printf '%s' "${node_json}" | "${jq_bin}" -c \
+					--arg ident "${target_ident}" \
+					--arg name "${target_name}" '
+					._dialer_proxy_identity = $ident
+					| ._dialer_proxy_name = $name
+					| del(._dialer_proxy_unresolved)
+				' 2>/dev/null)" || continue
+				[ -n "${updated_json}" ] && dbus set "fss_node_${node_id}=$(fss_b64_encode "${updated_json}")"
+			fi
+		fi
+	done <<-EOF
+${node_ids}
+EOF
 	return 0
 }

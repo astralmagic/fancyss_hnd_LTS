@@ -26,7 +26,7 @@ function exercise(schema) {
             appendChild() {}};
     }
     // Like an HTML select, assigning a value before its option exists clears the selection.
-    for (const key of ['ss_basic_proxy_ipv6_node', 'ss_basic_block_webrtc_node']) {
+    for (const key of ['ss_basic_proxy_ipv6_node', 'ss_basic_block_webrtc_node', 'ss_basic_dialer_proxy']) {
         let options = new Set(['']);
         let value = '';
         fields[key] = {
@@ -42,7 +42,7 @@ function exercise(schema) {
     const nodes = {'1': {name: 'first', type: '0'}, '2': {name: 'second', type: '0', block_webrtc_action: 'reject'}};
     let submitted;
     const ctx = vm.createContext({
-        E: id => fields[id], document: {createElement: () => ({})},
+        alert: () => {}, E: id => fields[id], document: {createElement: () => ({})},
         $: {ajax: options => options.success({result: [{...store}]}), extend: Object.assign},
         db_fss: {fss_data_schema: String(schema), fss_node_current: '1'}, confs: nodes, ss_nodes: ['1', '2', '27'],
         get_shunt_supported_target_nodes: () => ['1', '2', '27'].map(id => ({id, label: id})),
@@ -69,7 +69,9 @@ function exercise(schema) {
         strip_legacy_node_fields is_ws_available showhide`.split(/\s+/)) {
         ctx[stub] = () => {};
     }
-    const functions = `get_dbus_data conf2obj init_global_form_options ssconf_node2obj ss_node_sel
+    const functions = `get_dbus_data conf2obj init_global_form_options ssconf_node2obj ss_node_sel fill_main_panel_node rollback_shunt_node_selection
+        get_node_dialer_raw_meta refresh_dialer_proxy_select validate_chain_dialer_selection
+        is_node_type_chain_supported is_node_id_chain_supported apply_dialer_proxy_to_node_bag
         get_node_storage_schema is_node_runtime_field is_node_bool_field sync_ipv6_proxy_ui
         refresh_ipv6_node_options refresh_webrtc_node_options save compfilter get_compare_store
         get_node_type should_save_main_panel_node sync_shunt_current_node_selection`.split(/\s+/);
@@ -113,6 +115,25 @@ function exercise(schema) {
     fields.ssconf_basic_node.value = '1';
     ctx.ss_node_sel();
     saveAndCheck({ss_basic_proxy_ipv6_node: '2', ss_basic_block_webrtc_node: ''});
+
+    if (schema === 2) {
+        nodes['1']._dialer_proxy_unresolved = '1';
+        nodes['1']._dialer_proxy_name = 'Deleted relay';
+        nodes['2']._dialer_proxy = '1';
+        ctx.get_dbus_data();
+        assert.equal(fields.ss_basic_dialer_proxy.value, '__unresolved__');
+        submitted = undefined;
+        assert.equal(ctx.save(), false);
+        assert.equal(submitted, undefined);
+        fields.ssconf_basic_node.value = '2';
+        ctx.ss_node_sel();
+        assert.equal(fields.ss_basic_dialer_proxy.value, '1');
+        ctx.rollback_shunt_node_selection('1');
+        assert.equal(fields.ss_basic_dialer_proxy.value, '__unresolved__');
+        ctx.ss_node_sel();
+        fields.ss_basic_dialer_proxy.value = '';
+        saveAndCheck({});
+    }
 
     for (const key of Object.keys(globals)) delete store[key];
     ctx.get_dbus_data();
