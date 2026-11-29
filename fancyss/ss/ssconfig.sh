@@ -90,6 +90,18 @@ add_wan_bypass_ips_to_ignlist() {
 			;;
 		esac
 	fi
+	if [ -n "${FSS_IPV6_EXIT_SERVER_ADDR:-}" ]; then
+		case "${FSS_IPV6_EXIT_SERVER_ADDR}" in
+		*:*)
+			ipset -! add ignlist6 "${FSS_IPV6_EXIT_SERVER_ADDR}" >/dev/null 2>&1 || true
+			;;
+		*)
+			if printf '%s' "${FSS_IPV6_EXIT_SERVER_ADDR}" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+				ipset -! add ignlist "${FSS_IPV6_EXIT_SERVER_ADDR}" >/dev/null 2>&1 || true
+			fi
+			;;
+		esac
+	fi
 }
 
 warn_xray_allow_insecure_removed() {
@@ -478,7 +490,114 @@ check_internet(){
 }
 
 ipv6_proxy_enabled() {
-	[ "${ss_basic_proxy_ipv6}" == "1" ]
+	[ "${ss_basic_proxy_ipv6}" = "1" ]
+}
+
+get_ipv6_proxy_outbound_mode() {
+	case "${ss_basic_proxy_ipv6_outbound}" in
+	node|reject|direct)
+		echo "${ss_basic_proxy_ipv6_outbound}"
+		;;
+	*)
+		echo "follow"
+		;;
+	esac
+}
+
+get_ipv6_proxy_priority_mode() {
+	case "${ss_basic_proxy_ipv6_priority}" in
+	fallback)
+		echo "fallback"
+		;;
+	*)
+		echo "override"
+		;;
+	esac
+}
+
+ipv6_proxy_core_is_xray() {
+	[ "${ss_basic_mode}" = "7" ] && return 0
+	case "${ss_basic_type}" in
+	0|3|4|5|8)
+		return 0
+		;;
+	esac
+	[ "${ss_basic_v2ray_use_json}" = "1" ] && return 0
+	[ "${ss_basic_xray_use_json}" = "1" ] && return 0
+	return 1
+}
+
+ipv6_proxy_resolve_node_id() {
+	fss_require_shunt_lib >/dev/null 2>&1 || return 1
+	fss_shunt_resolve_ipv6_node_id
+}
+
+ipv6_proxy_runtime_mode() {
+	if ! ipv6_proxy_enabled; then
+		echo "off"
+		return 0
+	fi
+	if [ -n "${FSS_IPV6_RUNTIME_MODE:-}" ]; then
+		echo "${FSS_IPV6_RUNTIME_MODE}"
+		return 0
+	fi
+	local outbound="$(get_ipv6_proxy_outbound_mode)"
+	case "${outbound}" in
+	follow)
+		echo "tproxy"
+		;;
+	reject|direct)
+		if [ "${ss_basic_mode}" = "7" ]; then
+			echo "tproxy_v6"
+		elif [ "${outbound}" = "reject" ]; then
+			echo "reject_fw"
+		else
+			echo "direct_bypass"
+		fi
+		;;
+	node)
+		if ipv6_proxy_core_is_xray; then
+			local target_id=""
+			target_id="$(ipv6_proxy_resolve_node_id 2>/dev/null)" || target_id=""
+			if [ -n "${target_id}" ]; then
+				if [ "${ss_basic_mode}" != "7" ] && [ "${target_id}" = "${ssconf_basic_node}" ]; then
+					echo "tproxy"
+				else
+					echo "tproxy_v6"
+				fi
+			else
+				echo "reject_fw"
+			fi
+		else
+			echo "reject_fw"
+		fi
+		;;
+	*)
+		echo "tproxy"
+		;;
+	esac
+}
+
+ipv6_proxy_uses_tproxy() {
+	local mode="$(ipv6_proxy_runtime_mode)"
+	[ "${mode}" = "tproxy" ] || [ "${mode}" = "tproxy_v6" ]
+}
+
+ipv6_proxy_uses_dedicated_port() {
+	[ "$(ipv6_proxy_runtime_mode)" = "tproxy_v6" ]
+}
+
+ipv6_proxy_uses_reject_fw() {
+	[ "$(ipv6_proxy_runtime_mode)" = "reject_fw" ]
+}
+
+ipv6_proxy_uses_direct_bypass() {
+	[ "$(ipv6_proxy_runtime_mode)" = "direct_bypass" ]
+}
+
+ipv6_proxy_allows_proxy_aaaa() {
+	local mode="$(ipv6_proxy_runtime_mode)"
+	[ "${mode}" = "tproxy" ] || [ "${mode}" = "tproxy_v6" ] || [ "${mode}" = "direct_bypass" ]
 }
 
 ipv6_proxy_supported() {
@@ -494,27 +613,82 @@ ipv6_proxy_supported() {
 	return 1
 }
 
+fallback_ipv6_precheck() {
+	case "$(get_ipv6_proxy_outbound_mode)" in
+	follow)
+		disable_ipv6_proxy_runtime
+		;;
+	*)
+		if ! ip6tables -t filter -L FORWARD >/dev/null 2>&1; then
+			echo_date "IPv6 防泄漏拦截不可用，中止启动并保留出口配置。"
+			return 1
+		fi
+		FSS_IPV6_RUNTIME_MODE="reject_fw"
+		echo_date "本次使用 IPv6 防火墙拦截，下次启动重新检查出口。"
+		;;
+	esac
+}
+
 check_ipv6_proxy_prerequisites() {
+	FSS_IPV6_RUNTIME_MODE=""
+	FSS_IPV6_EXIT_SERVER_ADDR=""
 	ipv6_proxy_enabled || return 0
 	echo_date "➡️ IPv6透明代理预检查..."
+	local outbound="$(get_ipv6_proxy_outbound_mode)"
+	local priority="$(get_ipv6_proxy_priority_mode)"
+
+	if [ "$(nvram get ipv6_service)" = "disabled" ];then
+		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
+		echo_date "+ 检测到路由器系统未开启IPv6，请先到【高级设置】-【IPv6】完成配置！ +"
+		echo_date "+ 页面路径：/Advanced_IPv6_Content.asp                          +"
+		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
+		fallback_ipv6_precheck
+		return
+	fi
+
+	if [ "${outbound}" = "node" ]; then
+		if ! ipv6_proxy_core_is_xray; then
+			echo_date "⚠️当前主节点核心不支持独立IPv6出口节点转发，已自动回退为【拦截并回退IPv4（reject）】以防止IPv6泄漏。"
+			FSS_IPV6_RUNTIME_MODE="reject_fw"
+		else
+			local ipv6_target=""
+			ipv6_target="$(ipv6_proxy_resolve_node_id 2>/dev/null)" || ipv6_target=""
+			if [ -z "${ipv6_target}" ]; then
+				echo_date "⚠️指定的IPv6出口节点[${ss_basic_proxy_ipv6_node:-空}]不存在或不支持Xray，已自动回退为【拦截并回退IPv4（reject）】以防止IPv6泄漏。"
+				FSS_IPV6_RUNTIME_MODE="reject_fw"
+			elif [ "${ss_basic_mode}" != "7" ] && [ "${ipv6_target}" = "${ssconf_basic_node}" ]; then
+				echo_date "ℹ️指定的IPv6出口节点[#${ipv6_target}]与当前主节点一致，直接复用主节点透明代理通道。"
+				FSS_IPV6_RUNTIME_MODE="tproxy"
+			else
+				ss_basic_proxy_ipv6_node="${ipv6_target}"
+				FSS_IPV6_RUNTIME_MODE="tproxy_v6"
+			fi
+		fi
+	fi
+
+	local rt_mode="$(ipv6_proxy_runtime_mode)"
+
+	if [ "${rt_mode}" = "direct_bypass" ]; then
+		echo_date "✅️ IPv6出口策略为【直连（direct）】，不劫持IPv6流量并保留AAAA解析。"
+		return 0
+	fi
+
+	if [ "${rt_mode}" = "reject_fw" ]; then
+		if ! ip6tables -t filter -L FORWARD >/dev/null 2>&1; then
+			echo_date "错误：当前系统不支持ip6tables filter表，无法启用IPv6防泄漏拦截！"
+			return 1
+		fi
+		echo_date "✅️ IPv6防泄漏拦截模式（reject）预检查通过，将拦截命中代理链的IPv6流量以快速回退IPv4！"
+		return 0
+	fi
+
 	if ! ipv6_proxy_supported; then
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
 		echo_date "+ 当前节点类型暂不支持IPv6透明代理，本次将自动回退到IPv4模式！ +"
 		echo_date "+ 并强制开启代理域名IPv6过滤，避免代理域名解析到IPv6后直连。 +"
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
-	fi
-
-	if [ "$(nvram get ipv6_service)" == "disabled" ];then
-		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		echo_date "+ 检测到路由器系统未开启IPv6，请先到【高级设置】-【IPv6】完成配置！ +"
-		echo_date "+ 页面路径：/Advanced_IPv6_Content.asp                          +"
-		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 
 	if [ ! -f "/usr/lib/xtables/libip6t_REDIRECT.so" ];then
@@ -522,9 +696,8 @@ check_ipv6_proxy_prerequisites() {
 		echo_date "+ 当前固件iptables缺少libip6t_REDIRECT扩展，无法启用ipv6代理！ +"
 		echo_date "+           请尝试将固件升级到最新版本后再启用此功能！         +"
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 
 	check_internet6_pre
@@ -532,9 +705,8 @@ check_ipv6_proxy_prerequisites() {
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
 		echo_date "+ 检测到路由器当前没有可用的IPv6全局地址，无法开启IPv6透明代理！ +"
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 
 	check_internet6
@@ -542,43 +714,47 @@ check_ipv6_proxy_prerequisites() {
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
 		echo_date "+ 检测到路由器当前无法正常访问IPv6公网，无法开启IPv6透明代理！ +"
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 
 	if ! ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then
 		echo_date "错误：当前系统不支持ip6tables nat表，无法开启IPv6透明代理！"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 	if ! ip6tables -t mangle -L PREROUTING >/dev/null 2>&1; then
 		echo_date "错误：当前系统不支持ip6tables mangle表，无法开启IPv6透明代理！"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 	if ! ip6tables -t filter -L FORWARD >/dev/null 2>&1; then
 		echo_date "错误：当前系统不支持ip6tables filter表，无法开启IPv6透明代理！"
-		disable_ipv6_proxy_runtime
-		echo_date "↪ 已自动关闭IPv6代理开关，回退到纯IPv4代理模式继续运行。"
-		return 0
+		fallback_ipv6_precheck
+		return
 	fi
 
-	echo_date "✅️ IPv6透明代理预检查通过，继续！"
+	if [ "${rt_mode}" = "tproxy_v6" ]; then
+		echo_date "✅️ IPv6透明代理预检查通过（独立出口模式：${outbound}，优先级：${priority}，端口：3334），继续！"
+	else
+		echo_date "✅️ IPv6透明代理预检查通过，继续！"
+	fi
 }
 
 sync_dns_ipv6_policy() {
 	set_default "ss_basic_dns_plan" "1"
 	set_default "ss_basic_chng_ipv6_drop_proxy" "1"
 	if [ "${ss_basic_dns_plan}" == "1" ];then
-		if ipv6_proxy_enabled; then
+		if ipv6_proxy_allows_proxy_aaaa; then
 			return 0
 		fi
 		if [ "${ss_basic_chng_ipv6_drop_proxy}" != "1" ];then
-			echo_date "⚠️检测到当前使用chinadns-ng且未开启IPv6代理，但【过滤代理】未勾选。"
-			echo_date "🔁为避免代理域名解析到IPv6地址后直连访问，本次自动启用【过滤代理】。"
+			if ipv6_proxy_uses_reject_fw; then
+				echo_date "ℹ️检测到当前IPv6出口策略为【拦截并回退IPv4（reject）】，自动启用chinadns-ng【过滤代理】AAAA。"
+			else
+				echo_date "⚠️检测到当前使用chinadns-ng且未开启IPv6代理，但【过滤代理】未勾选。"
+				echo_date "🔁为避免代理域名解析到IPv6地址后直连访问，本次自动启用【过滤代理】。"
+			fi
 			ss_basic_chng_ipv6_drop_proxy="1"
 			dbus set ss_basic_chng_ipv6_drop_proxy="1"
 		fi
@@ -586,8 +762,10 @@ sync_dns_ipv6_policy() {
 	fi
 
 	if [ "${ss_basic_dns_plan}" == "2" ];then
-		if ipv6_proxy_enabled; then
+		if ipv6_proxy_allows_proxy_aaaa; then
 			echo_date "ℹ️检测到当前使用smartdns且已开启IPv6代理，SmartDNS将保留代理域名的AAAA解析。"
+		elif ipv6_proxy_uses_reject_fw; then
+			echo_date "ℹ️检测到当前使用smartdns且IPv6出口策略为【拦截并回退IPv4（reject）】，SmartDNS将同步抑制代理域名的AAAA解析。"
 		else
 			echo_date "ℹ️检测到当前使用smartdns且未开启IPv6代理，SmartDNS将按当前代理模式动态抑制需要代理域名的AAAA解析。"
 		fi
@@ -743,6 +921,9 @@ prepare_system() {
 	# Default enabled in UI: block QUIC to avoid HTTP/3 direct-connect bypassing TCP-only proxy.
 	set_default "ss_basic_block_quic" "1"
 	set_default "ss_basic_proxy_ipv6" "0"
+	set_default "ss_basic_proxy_ipv6_outbound" "follow"
+	set_default "ss_basic_proxy_ipv6_node" ""
+	set_default "ss_basic_proxy_ipv6_priority" "override"
 	set_default "ss_basic_block_webrtc" "0"
 	set_default "ss_basic_block_webrtc_action" "reject"
 	set_default "ss_basic_block_webrtc_node" ""
@@ -799,7 +980,7 @@ prepare_system() {
 	echo_date "准备工作：检测基础网络连通性..."
 	check_internet
 	echo_date "准备工作：同步DNS与IPv6策略..."
-	check_ipv6_proxy_prerequisites
+	check_ipv6_proxy_prerequisites || return 1
 	sync_dns_ipv6_policy
 
 	# 4. 检测路由器时间是否正确，只有vmess协议节点需要检测时间正确否
@@ -1000,7 +1181,11 @@ get_tproxy_port4() {
 }
 
 get_tproxy_port6() {
-	echo "3333"
+	if ipv6_proxy_uses_dedicated_port; then
+		echo "3334"
+	else
+		echo "3333"
+	fi
 }
 
 proxy_core_supports_udp() {
@@ -1681,13 +1866,25 @@ verify_proxy_ingress_rules() {
 		printf '%s\n' "${chain_rules}" | grep -q -- '-j REDIRECT' || return 1
 	fi
 
-	if [ "${ss_basic_proxy_ipv6}" = "1" ] && ip6tables -t nat -L SHADOWSOCKS6 >/dev/null 2>&1; then
+	local v6_tproxy="0"
+	local v6_reject="0"
+	if type ipv6_proxy_uses_tproxy >/dev/null 2>&1; then
+		ipv6_proxy_uses_tproxy && v6_tproxy="1"
+		ipv6_proxy_uses_reject_fw && v6_reject="1"
+	elif [ "${ss_basic_proxy_ipv6}" = "1" ]; then
+		v6_tproxy="1"
+	fi
+	if [ "${v6_tproxy}" = "1" ]; then
 		ip6tables -t nat -C PREROUTING -p tcp -j SHADOWSOCKS6 >/dev/null 2>&1 || return 1
 		if [ -n "${active_chain}" ] && [ "${active_chain}" != "RETURN" ]; then
 			local active_chain6="SHADOWSOCKS6_${active_chain#SHADOWSOCKS_}"
 			chain_rules="$(ip6tables -t nat -S "${active_chain6}" 2>/dev/null)" || return 1
 			printf '%s\n' "${chain_rules}" | grep -q -- '-j REDIRECT' || return 1
 		fi
+	fi
+	if [ "${v6_reject}" = "1" ] || { [ "${v6_tproxy}" = "1" ] && [ "${ss_basic_mode}" = "7" ] && [ "${ss_basic_proxy_ipv6_outbound:-}" = "reject" ]; }; then
+		ip6tables -t filter -L SHADOWSOCKS6_BLOCK >/dev/null 2>&1 || return 1
+		ip6tables -t filter -C FORWARD -i br+ -j SHADOWSOCKS6_BLOCK >/dev/null 2>&1 || return 1
 	fi
 	return 0
 }
@@ -1701,7 +1898,7 @@ install_fail_closed_guard() {
 	if ! install_fail_closed_guard_family iptables FSS_FC_GUARD ""; then
 		return 1
 	fi
-	if [ "${ss_basic_proxy_ipv6}" = "1" ] || ip6tables -t mangle -L SHADOWSOCKS6 >/dev/null 2>&1 || ip6tables -t filter -L SHADOWSOCKS6 >/dev/null 2>&1; then
+	if [ "${ss_basic_proxy_ipv6}" = "1" ] || ip6tables -t mangle -L SHADOWSOCKS6 >/dev/null 2>&1 || ip6tables -t filter -L SHADOWSOCKS6 >/dev/null 2>&1 || ip6tables -t filter -L SHADOWSOCKS6_BLOCK >/dev/null 2>&1; then
 		if ! install_fail_closed_guard_family ip6tables FSS_FC_GUARD6 "6"; then
 			[ "${had_v4_prev}" = "1" ] || remove_fail_closed_guard_family iptables FSS_FC_GUARD >/dev/null 2>&1 || true
 			return 1
@@ -2425,7 +2622,7 @@ smartdns_append_ipv6_policy() {
 $(fss_airport_special_iter_active_tsv 2>/dev/null)
 		EOF
 	}
-	if [ "${ss_basic_proxy_ipv6}" = "1" ];then
+	if ipv6_proxy_allows_proxy_aaaa; then
 		cat >> "${outfile}" <<-'EOF'
 force-AAAA-SOA no
 EOF
@@ -2443,6 +2640,9 @@ address /domain-set:gfwlist/#6
 address /domain-set:black_list/#6
 address /domain-set:rotlist/#6
 EOF
+		if grep -q '^domain-set -name shunt_proxy ' "${outfile}" 2>/dev/null; then
+			echo "address /domain-set:shunt_proxy/#6" >> "${outfile}"
+		fi
 		if [ "${has_node_direct}" = "1" ];then
 			echo "address /domain-set:node_direct/-6" >> "${outfile}"
 		fi
@@ -3276,9 +3476,11 @@ start_chinadns_ng(){
 		dbus set ss_basic_internet6_flag=1
 		local chng_drop_direc="${ss_basic_chng_ipv6_drop_direc}"
 		local chng_drop_proxy="${ss_basic_chng_ipv6_drop_proxy}"
-		if ipv6_proxy_enabled; then
+		if ipv6_proxy_allows_proxy_aaaa; then
 			chng_drop_proxy="0"
 			echo_date "检测到IPv6透明代理已开启，代理域名的AAAA过滤将自动关闭。"
+		elif ipv6_proxy_uses_reject_fw; then
+			chng_drop_proxy="1"
 		fi
 		if [ "${chng_drop_direc}" == "0" -a "${chng_drop_proxy}" == "1" ];then
 			cat >>"/tmp/chinadns_ng.conf" <<-EOF
@@ -3638,11 +3840,93 @@ EOF
 	return 0
 }
 
+prepare_single_node_ipv6_outbound_json() {
+	local target_id="$1"
+	local out_file="$2"
+	local ids_file=""
+	local src_out=""
+	local srv_addr=""
+
+	[ -n "${target_id}" ] && [ -n "${out_file}" ] || return 1
+	fss_require_shunt_lib >/dev/null 2>&1 || return 1
+	if type fss_shunt_target_is_proxy_node >/dev/null 2>&1 && ! fss_shunt_target_is_proxy_node "${target_id}"; then
+		return 1
+	fi
+	mkdir -p "${FSS_SHUNT_RUNTIME_DIR:-/tmp/fancyss_shunt}" >/dev/null 2>&1 || return 1
+	ids_file="${FSS_SHUNT_RUNTIME_DIR:-/tmp/fancyss_shunt}/ipv6_single_ids.$$"
+	printf '%s\n' "${target_id}" > "${ids_file}" || return 1
+	if ! fss_shunt_try_prepare_webtest_outbounds "${ids_file}"; then
+		rm -f "${ids_file}" >/dev/null 2>&1
+		return 1
+	fi
+	rm -f "${ids_file}" >/dev/null 2>&1
+	src_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json"
+	[ -s "${src_out}" ] || return 1
+	cp -f "${src_out}" "${out_file}" || return 1
+	srv_addr="$(run jq -r '[.settings.vnext[]?.address, .settings.servers[]?.address, .settings.address] | map(select(type == "string" and length > 0)) | .[0] // empty' "${out_file}" 2>/dev/null)"
+	if [ -n "${srv_addr}" ]; then
+		FSS_IPV6_EXIT_SERVER_ADDR="${srv_addr}"
+	fi
+	return 0
+}
+
 append_xray_ipv6_tproxy_inbound() {
 	local config_file="$1"
 	local tmp_file="${config_file}.ipv6"
-	ipv6_proxy_enabled || return 0
+	local out_json="${config_file}.ipv6_out.$$"
+	local rt_mode="$(ipv6_proxy_runtime_mode)"
+	local target_id=""
+
 	[ -f "${config_file}" ] || return 1
+	case "${rt_mode}" in
+	off|reject_fw|direct_bypass)
+		return 0
+		;;
+	tproxy_v6)
+		if [ "${ss_basic_mode}" != "7" ] && [ "$(get_ipv6_proxy_outbound_mode)" = "node" ]; then
+			target_id="$(ipv6_proxy_resolve_node_id 2>/dev/null)" || target_id=""
+			if [ -z "${target_id}" ] || ! prepare_single_node_ipv6_outbound_json "${target_id}" "${out_json}"; then
+				rm -f "${out_json}" >/dev/null 2>&1
+				echo_date "⚠️单节点模式加载IPv6出口节点[${target_id:-空}]出站配置失败，已安全回退为【拦截并回退IPv4（reject）】。"
+				FSS_IPV6_RUNTIME_MODE="reject_fw"
+				return 0
+			fi
+			if ! run jq --slurpfile v6ob "${out_json}" '
+				($v6ob[0] + {"tag": "fss_ipv6_out"}) as $ob |
+				.inbounds = ((.inbounds // []) | map(select(.tag != "tproxy-in-v6" and .port != 3334))) + [{
+					"tag": "tproxy-in-v6",
+					"listen": "0.0.0.0",
+					"port": 3334,
+					"protocol": "dokodemo-door",
+					"settings": {
+						"network": "tcp,udp",
+						"followRedirect": true
+					}
+				}] |
+				.outbounds = ((.outbounds // []) | map(select(.tag != "fss_ipv6_out"))) + [$ob] |
+				.routing = (.routing // {}) |
+				.routing.domainStrategy = (.routing.domainStrategy // "AsIs") |
+				.routing.rules = [{
+					"type": "field",
+					"ruleTag": "fss_in_ipv6_exit",
+					"inboundTag": ["tproxy-in-v6"],
+					"network": "tcp,udp",
+					"outboundTag": "fss_ipv6_out"
+				}] + ((.routing.rules // []) | map(select(.ruleTag != "fss_in_ipv6_exit")))
+			' "${config_file}" > "${tmp_file}"; then
+				rm -f "${tmp_file}" "${out_json}" >/dev/null 2>&1
+				echo_date "⚠️注入单节点IPv6出口节点配置失败，已安全回退为【拦截并回退IPv4（reject）】。"
+				FSS_IPV6_RUNTIME_MODE="reject_fw"
+				return 0
+			fi
+			rm -f "${out_json}" >/dev/null 2>&1
+			mv -f "${tmp_file}" "${config_file}"
+			echo_date "✅️ 已在单节点Xray配置中注入独立IPv6出口节点[#${target_id}]（入站端口 3334 -> fss_ipv6_out）。"
+			return 0
+		fi
+		;;
+	esac
+
 	# Reuse the existing 3333 transparent proxy inbound for both IPv4 and IPv6.
 	if cat "${config_file}" | run jq -e '.inbounds[]? | select(.protocol == "dokodemo-door" and .port == 3333)' >/dev/null 2>&1; then
 		return 0
@@ -6260,6 +6544,39 @@ get_action_chain6() {
 	esac
 }
 
+get_action_chain6_block() {
+	case "$1" in
+	0)
+		echo "RETURN"
+		;;
+	1)
+		echo "SHADOWSOCKS6_BLOCK_GFW"
+		;;
+	2)
+		echo "SHADOWSOCKS6_BLOCK_CHN"
+		;;
+	3)
+		echo "SHADOWSOCKS6_BLOCK_GAM"
+		;;
+	5)
+		echo "SHADOWSOCKS6_BLOCK_GLO"
+		;;
+	6)
+		echo "SHADOWSOCKS6_BLOCK_HOM"
+		;;
+	7)
+		if [ "${ss_basic_mode}" = "7" ]; then
+			echo "SHADOWSOCKS6_BLOCK_SHU"
+		else
+			get_action_chain6_block "$(get_runtime_proxy_mode)"
+		fi
+		;;
+	*)
+		echo "SHADOWSOCKS6_BLOCK_CHN"
+		;;
+	esac
+}
+
 get_mode_name() {
 	case "$1" in
 	0)
@@ -6675,7 +6992,7 @@ apply_webrtc_block6() {
 	local common_ports="3478:3481,5349,19302:19309"
 
 	if [ "${action}" = "proxy" ]; then
-		if ipv6_proxy_enabled && proxy_core_supports_udp && [ "${mangle}" = "1" ] && ip6tables -t mangle -L PREROUTING >/dev/null 2>&1; then
+		if { type ipv6_proxy_uses_tproxy >/dev/null 2>&1 && ipv6_proxy_uses_tproxy || { ! type ipv6_proxy_uses_tproxy >/dev/null 2>&1 && ipv6_proxy_enabled; }; } && proxy_core_supports_udp && [ "${mangle}" = "1" ] && ip6tables -t mangle -L PREROUTING >/dev/null 2>&1; then
 			local tproxy_port6="$(get_tproxy_port6)"
 			if ensure_chain6 mangle SHADOWSOCKS6_WEBRTC; then
 				ip6tables -t mangle -F SHADOWSOCKS6_WEBRTC >/dev/null 2>&1 || true
@@ -7121,7 +7438,11 @@ prepare_anytls_merlinbox_compat() {
 }
 
 prepare_anytls_merlinbox_compat6() {
-	[ "${ss_basic_type}" = "9" ] && ipv6_proxy_enabled || return 0
+	if type ipv6_proxy_uses_tproxy >/dev/null 2>&1; then
+		[ "${ss_basic_type}" = "9" ] && ipv6_proxy_uses_tproxy || return 0
+	else
+		[ "${ss_basic_type}" = "9" ] && ipv6_proxy_enabled || return 0
+	fi
 	if ip6tables -t mangle -C PREROUTING -i br+ -j MERLINKBOX_PROXY_V6 >/dev/null 2>&1; then
 		ensure_chain_with_cmd ip6tables mangle FSS_ANYTLS_MB6 || return 1
 		ip6tables -t mangle -F FSS_ANYTLS_MB6 >/dev/null 2>&1 || return 1
@@ -7135,12 +7456,36 @@ prepare_anytls_merlinbox_compat6() {
 }
 
 start_ipv6_proxy_rules() {
-	if ipv6_proxy_enabled; then
+	local rt_mode="off"
+	if type ipv6_proxy_runtime_mode >/dev/null 2>&1; then
+		rt_mode="$(ipv6_proxy_runtime_mode)"
+	elif ipv6_proxy_enabled; then
+		rt_mode="tproxy"
+	fi
+	case "${rt_mode}" in
+	tproxy|tproxy_v6)
 		if ! _start_ipv6_iptables || ! prepare_anytls_merlinbox_compat6; then
 			[ "${FSS_FAIL_CLOSED_RESTART}" != "1" ] || return 1
+			if [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ]; then
+				return 1
+			fi
 			fallback_ipv6_proxy_to_ipv4 || return 1
+		elif [ "${ss_basic_mode:-}" = "7" ] && [ "${ss_basic_proxy_ipv6_outbound:-}" = "reject" ]; then
+			# Packets handled by Xray leave via OUTPUT. Guard forwarded traffic left by UDP ACLs.
+			_start_ipv6_reject_iptables || return 1
 		fi
-	fi
+		;;
+	reject_fw)
+		if ! _start_ipv6_reject_iptables; then
+			[ "${FSS_FAIL_CLOSED_RESTART}" != "1" ] || return 1
+			echo_date "⚠️写入IPv6防泄漏拦截规则失败，请检查ip6tables filter表支持情况。"
+			return 1
+		fi
+		;;
+	direct_bypass)
+		echo_date "ℹ️IPv6出口策略为【直连（direct）】，跳过ip6tables透明代理与拦截规则。"
+		;;
+	esac
 	return 0
 }
 
@@ -7591,13 +7936,120 @@ _start_iptables() {
 	apply_webrtc_block6
 }
 
+_start_ipv6_reject_iptables() {
+	echo_date "写入ip6tables防泄漏拦截规则（reject，快速回退IPv4）到ipv6 filter表中..."
+
+	resolve_ipv6_default_acl
+
+	echo_date "加载 IPv6 防泄漏规则：【${IPV6_ACL_DEFAULT_LABEL}】【全部端口】模式为：$(get_mode_name "${IPV6_ACL_DEFAULT_MODE}")"
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_ACT || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_ACT >/dev/null 2>&1 || return 1
+	if ! append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_ACT -p tcp -j REJECT --reject-with tcp-reset; then
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_ACT -p tcp -j REJECT || return 1
+	fi
+	if ! append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_ACT -p udp -j REJECT --reject-with icmp6-port-unreachable; then
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_ACT -p udp -j REJECT || return 1
+	fi
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -m set --match-set ignlist6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -d fc00::/7 -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -d fe80::/10 -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -d ff00::/8 -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -p icmpv6 -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -p udp -m multiport --dport 123,546:547 -j RETURN || return 1
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_GFW || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_GFW >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set white_static6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set white_list6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set gfwlist6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set router6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set chnlist6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -m set --match-set chnroute6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GFW -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_CHN || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_CHN >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set chnlist6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set chnroute6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set white_static6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -m set --match-set white_list6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_CHN -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_GAM || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_GAM >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -m set --match-set chnlist6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -m set --match-set chnroute6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -m set --match-set white_static6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -m set --match-set white_list6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GAM -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_GLO || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_GLO >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GLO -m set --match-set white_static6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GLO -m set --match-set white_list6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_GLO -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_HOM || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_HOM >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_HOM -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_HOM -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_HOM -m set --match-set gfwlist6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_HOM -m set --match-set white_static6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_HOM -m set --match-set white_list6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_HOM -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	ensure_chain6 filter SHADOWSOCKS6_BLOCK_SHU || return 1
+	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_SHU >/dev/null 2>&1 || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set chnlist6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set chnroute6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_static6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_list6 dst -j RETURN || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -j SHADOWSOCKS6_BLOCK_ACT || return 1
+
+	local acl_nu="${IPV6_ACL_RULES}"
+	if [ -n "${acl_nu}" ]; then
+		local acl="" source_rule6="" proxy_mode="" target_chain=""
+		for acl in ${acl_nu}
+		do
+			source_rule6=$(get_acl_source_rule6 ${acl})
+			[ -n "${source_rule6}" ] || continue
+			proxy_mode=$(eval echo \$ss_acl_mode_${acl})
+			target_chain="$(get_action_chain6_block ${proxy_mode})"
+			append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK ${source_rule6} -p tcp -$(get_jump_mode ${proxy_mode}) "${target_chain}" || return 1
+			append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK ${source_rule6} -p udp -$(get_jump_mode ${proxy_mode}) "${target_chain}" || return 1
+		done
+	fi
+
+	local default_chain="$(get_action_chain6_block ${IPV6_ACL_DEFAULT_MODE})"
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -p tcp -j "${default_chain}" || return 1
+	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK -p udp -j "${default_chain}" || return 1
+
+	if ! ip6tables -t filter -C FORWARD -i br+ -j SHADOWSOCKS6_BLOCK >/dev/null 2>&1; then
+		ip6tables -t filter -I FORWARD 1 -i br+ -j SHADOWSOCKS6_BLOCK >/dev/null 2>&1 || return 1
+	fi
+	return 0
+}
+
 _start_ipv6_iptables() {
 	echo_date "写入ip6tables规则到ipv6 nat/mangle/filter表中..."
 
 	resolve_ipv6_default_acl
 
 	local ipv6_ports="${IPV6_ACL_DEFAULT_PORTS}"
-	if [ "${ipv6_ports}" == "all" ];then
+	if [ "${ipv6_ports}" = "all" ];then
 		ipv6_ports=""
 		echo_date "加载IPv6默认ACL规则：【${IPV6_ACL_DEFAULT_LABEL}】【全部端口】模式为：$(get_mode_name ${IPV6_ACL_DEFAULT_MODE})"
 	else
@@ -8071,7 +8523,7 @@ detect_ip(){
 	local CURL_IP_FLAG="-4"
 	[ -z "${TIMEOUT}" ] && TIMEOUT="3"
 
-	if [ "${METHOD}" == "1" ] && ipv6_proxy_enabled; then
+	if [ "${METHOD}" == "1" ] && [ "$(ipv6_proxy_runtime_mode)" = "tproxy" ]; then
 		CURL_IP_FLAG=""
 	fi
 
@@ -8264,6 +8716,12 @@ apply_ss() {
 		return 1
 	}
 	refresh_runtime_context
+	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ] &&
+		{ [ "${ss_basic_proxy_ipv6_outbound}" != "direct" ] || [ "${ss_basic_mode}" = "7" ]; } &&
+		! ip6tables -t filter -L FORWARD >/dev/null 2>&1; then
+		echo_date "IPv6 filter 表不可用，保留当前服务和出口配置，中止启动。"
+		return 1
+	fi
 	if [ "${ss_basic_status}" == "1" ];then
 		FSS_FAIL_CLOSED_RESTART="1"
 		if shunt_hot_restart_eligible; then
@@ -8290,7 +8748,7 @@ apply_ss() {
 	# start
 	FSS_SKIP_XRAY_PORT_CLEANUP=""
 	[ "${shunt_hot_restart}" = "1" ] && FSS_SKIP_XRAY_PORT_CLEANUP="1"
-	prepare_system
+	prepare_system || return 1
 	resolv_server_ip
 	if [ "${FSS_FAIL_CLOSED_RESTART}" = "1" ]; then
 		add_current_server_ip_to_ignlist "${CURRENT_NODE_SERVER_RESOLVED_IP:-${ss_basic_server_ip}}"
@@ -8428,12 +8886,25 @@ get_status() {
 	iptables -nvL SHADOWSOCKS_SHU -t nat 2>/dev/null
 }
 
+restore_firewall_ipv6_mode() {
+	[ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ] || return 0
+	local profile=""
+	read -r profile < "${FIREWALL_PROFILE}" || return 1
+	case "${profile##*:}" in
+	tproxy|tproxy_v6|reject_fw|direct_bypass)
+		FSS_IPV6_RUNTIME_MODE="${profile##*:}"
+		;;
+	*) return 1 ;;
+	esac
+}
+
 apply_ss_by_nat() {
 	# 1. 开机的时候会触发，此时其它组件都没有准备，需要开启
 	# 2. 防火墙重启，重新拨号等会触发，此时其它组件都是ok的，只需要重启iptables
 	echo_date ======================= 梅林固件 - 【科学上网】 ========================
 	echo_date
 	echo_date "restart by nat!"
+	restore_firewall_ipv6_mode || { apply_ss; return $?; }
 	fss_base_load_current_node_env || return 1
 	refresh_runtime_context
 	init_protocol_config_paths
@@ -8442,7 +8913,7 @@ apply_ss_by_nat() {
 		start_ss_obfs_helper
 	fi
 	flush_iptables
-	load_iptables
+	load_iptables || return 1
 	echo_date
 	echo_date ------------------------ 【科学上网】 启动完毕 ------------------------
 }
@@ -8470,6 +8941,7 @@ reload_iptables_only() {
 	local want_ssr_udp="0"
 
 	echo_date "[partial-reload] 正在校验防火墙局部重载前置条件..."
+	restore_firewall_ipv6_mode || return 1
 	if [ "${ss_basic_status}" != "1" ]; then
 		echo_date "[partial-reload] 服务未处于运行状态，回退完整重启。"
 		return 1
@@ -8485,6 +8957,9 @@ reload_iptables_only() {
 	fi
 
 	set_default "ss_basic_block_quic" "1"
+	set_default "ss_basic_proxy_ipv6_outbound" "follow"
+	set_default "ss_basic_proxy_ipv6_node" ""
+	set_default "ss_basic_proxy_ipv6_priority" "override"
 	set_default "ss_basic_block_webrtc" "0"
 	set_default "ss_basic_block_webrtc_action" "reject"
 	set_default "ss_basic_block_webrtc_node" ""
@@ -8799,11 +9274,19 @@ reload_scopes() {
 firewall_profile() {
 	local core="${ss_basic_type}"
 	[ "${ss_basic_mode}" != "7" ] || core=xray
-	printf '%s:%s:%s\n' "${ss_basic_mode}" "${core}" "${mangle}"
+	local ipv6=""
+	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ]; then
+		ipv6=":$(ipv6_proxy_runtime_mode)"
+	fi
+	printf '%s:%s:%s%s\n' "${ss_basic_mode}" "${core}" "${mangle}" "${ipv6}"
 }
 
 firewall_profile_matches() {
 	local active=""
+	# Preparing a node exit can change the listening port or fall back to firewall rejection.
+	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-}" = "node" ]; then
+		return 1
+	fi
 	[ -r "${FIREWALL_PROFILE}" ] && read -r active < "${FIREWALL_PROFILE}" || return 1
 	[ "${active}" = "$(firewall_profile)" ] || return 1
 	iptables -t nat -C PREROUTING -p tcp -j SHADOWSOCKS >/dev/null 2>&1 || return 1

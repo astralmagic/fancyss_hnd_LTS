@@ -1870,6 +1870,8 @@ install_now(){
 
 	[ -z "$(dbus get ss_basic_proxy_newb)" ] && dbus set ss_basic_proxy_newb=1
 	[ -z "$(dbus get ss_basic_proxy_ipv6)" ] && dbus set ss_basic_proxy_ipv6=0
+	[ -z "$(dbus get ss_basic_proxy_ipv6_outbound)" ] && dbus set ss_basic_proxy_ipv6_outbound=follow
+	[ -z "$(dbus get ss_basic_proxy_ipv6_priority)" ] && dbus set ss_basic_proxy_ipv6_priority=override
 	[ -z "$(dbus get ss_basic_block_webrtc)" ] && dbus set ss_basic_block_webrtc=0
 	[ -z "$(dbus get ss_basic_block_webrtc_action)" ] && dbus set ss_basic_block_webrtc_action=reject
 	[ -z "$(dbus get ss_basic_block_webrtc_ports)" ] && dbus set ss_basic_block_webrtc_ports=common

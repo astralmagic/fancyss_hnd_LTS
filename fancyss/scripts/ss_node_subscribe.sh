@@ -3619,6 +3619,7 @@ sub_should_run_reference_postwrite(){
 	if [ -z "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" ] || [ ! -f "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" ];then
 		return 0
 	fi
+	[ -z "$(dbus get ss_basic_proxy_ipv6_node)$(dbus get ss_basic_proxy_ipv6_node_identity)" ] || return 0
 	sub_node_tool_plan_current_changed && return 0
 	sub_node_tool_plan_failover_changed && return 0
 	return 1
@@ -3684,7 +3685,7 @@ sub_resolve_reference_from_plan(){
 	if [ -n "${current_identity}" ];then
 		line=$(awk -F '\t' -v identity="${current_identity}" '$1 == "map" && $4 == identity {print $5 "\t" $6; exit}' "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" 2>/dev/null)
 	fi
-	if [ -z "${line}" ] && [ -n "${current_id}" ];then
+	if [ -z "${line}" ] && [ -n "${current_id}" ] && { [ "${3:-}" != "strict" ] || [ -z "${current_identity}" ]; };then
 		line=$(awk -F '\t' -v node_id="${current_id}" '$1 == "map" && $3 == node_id {print $5 "\t" $6; exit}' "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" 2>/dev/null)
 	fi
 	[ -n "${line}" ] || return 1
@@ -3700,7 +3701,7 @@ sub_resolve_reference_new_id(){
 	local plan_result=""
 
 	SUB_REFERENCE_RESOLVED_IDENTITY=""
-	plan_result="$(sub_resolve_reference_from_plan "${current_id}" "${current_identity}" 2>/dev/null)" || plan_result=""
+	plan_result="$(sub_resolve_reference_from_plan "${current_id}" "${current_identity}" "${3:-}" 2>/dev/null)" || plan_result=""
 	if [ -n "${plan_result}" ];then
 		mapped="$(printf '%s' "${plan_result}" | awk -F '\t' '{print $1}')"
 		mapped_identity="$(printf '%s' "${plan_result}" | awk -F '\t' '{print $2}')"
@@ -3716,6 +3717,12 @@ sub_resolve_reference_new_id(){
 			SUB_REFERENCE_RESOLVED_IDENTITY="$(fss_get_node_identity_by_id "${mapped}" 2>/dev/null)"
 			printf '%s' "${mapped}"
 			return 0
+		fi
+	fi
+	if [ "${3:-}" = "strict" ]; then
+		[ -z "${current_identity}" ] || return 1
+		if [ -f "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" ] && awk -F '\t' -v id="${current_id}" '($1 == "unmapped" || $1 == "remove") && $2 == id {found=1} END {exit !found}' "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}"; then
+			return 1
 		fi
 	fi
 	if [ -n "${current_id}" ] && fss_node_id_exists "${current_id}" 2>/dev/null;then
@@ -3797,6 +3804,35 @@ sub_apply_shunt_reference_rewrite(){
 		fi
 		;;
 	esac
+
+	local ipv6_target=""
+	local ipv6_identity=""
+	ipv6_target="$(dbus get ss_basic_proxy_ipv6_node)"
+	ipv6_identity="$(dbus get ss_basic_proxy_ipv6_node_identity)"
+	if [ -n "${ipv6_target}${ipv6_identity}" ];then
+		mapped_target="$(sub_resolve_reference_new_id "${ipv6_target}" "${ipv6_identity}" strict 2>/dev/null)"
+		if [ -n "${mapped_target}" ];then
+			mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)"
+			if [ "${mapped_target}" != "${ipv6_target}" ];then
+				dbus set ss_basic_proxy_ipv6_node="${mapped_target}"
+				changed_default=$((changed_default + 1))
+			fi
+			if [ -n "${mapped_identity}" ] && [ "${mapped_identity}" != "${ipv6_identity}" ];then
+				dbus set ss_basic_proxy_ipv6_node_identity="${mapped_identity}"
+				synced_identities=$((synced_identities + 1))
+			fi
+		else
+			dbus set ss_basic_proxy_ipv6_node=""
+			sub_reference_notice_add \
+				"ipv6_exit" \
+				"IPv6出口节点已失效" \
+				"IPv6出口策略指定的代理节点已无法恢复，请到【附加功能】-【代理行为】重新选择IPv6出口节点。" \
+				"${ipv6_target}" \
+				"" \
+				"missing"
+			unresolved=$((unresolved + 1))
+		fi
+	fi
 
 	rules_b64="$(dbus get ss_basic_shunt_rules)"
 	[ -n "${rules_b64}" ] || {

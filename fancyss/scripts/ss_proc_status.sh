@@ -370,6 +370,47 @@ GET_SWITCH_NAME(){
 	fi
 }
 
+GET_IPV6_PROXY_DESC(){
+	if [ "${ss_basic_proxy_ipv6}" != "1" ];then
+		echo "关闭"
+		return 0
+	fi
+	local outbound="${ss_basic_proxy_ipv6_outbound:-follow}"
+	local priority="${ss_basic_proxy_ipv6_priority:-override}"
+	local prio_desc="统一出口"
+	[ "${priority}" = "fallback" ] && prio_desc="分流兜底"
+	case "${outbound}" in
+	node)
+		if [ -n "${ss_basic_proxy_ipv6_node}" ]; then
+			if [ "${ss_basic_mode}" = "7" ]; then
+				echo "开启（指定节点 #${ss_basic_proxy_ipv6_node} / ${prio_desc}）"
+			else
+				echo "开启（指定节点 #${ss_basic_proxy_ipv6_node}）"
+			fi
+		else
+			echo "开启（指定节点未配置，回退拦截IPv4）"
+		fi
+		;;
+	reject)
+		if [ "${ss_basic_mode}" = "7" ] && [ "${priority}" = "fallback" ]; then
+			echo "开启（分流兜底拦截 reject）"
+		else
+			echo "开启（拦截并回退IPv4 / 防泄漏）"
+		fi
+		;;
+	direct)
+		if [ "${ss_basic_mode}" = "7" ] && [ "${priority}" = "fallback" ]; then
+			echo "开启（分流兜底直连 direct）"
+		else
+			echo "开启（直连 direct）"
+		fi
+		;;
+	*)
+		echo "开启（跟随当前主节点 / 分流规则）"
+		;;
+	esac
+}
+
 GET_WEBRTC_BLOCK_DESC(){
 	if [ "${ss_basic_block_webrtc}" != "1" ];then
 		echo "关闭"
@@ -448,7 +489,7 @@ has_filter_table4() {
 }
 
 has_filter_table6() {
-	chain_exists ip6tables filter SHADOWSOCKS6 || chain_exists ip6tables filter SHADOWSOCKS6_WEBRTC
+	chain_exists ip6tables filter SHADOWSOCKS6 || chain_exists ip6tables filter SHADOWSOCKS6_BLOCK || chain_exists ip6tables filter SHADOWSOCKS6_WEBRTC
 }
 
 GET_VM_RSS(){
@@ -961,7 +1002,7 @@ check_status() {
 	echo "🟠 DNS方案：$(GET_DNS_PLAN_NAME)"
 	echo "🟠 DNS劫持：$(GET_SWITCH_NAME "${ss_basic_dns_hijack}")"
 	echo "🟠 UDP透明代理：$(GET_SWITCH_NAME "${mangle}")"
-	echo "🟠 IPv6代理：$(GET_SWITCH_NAME "${ss_basic_proxy_ipv6}")"
+	echo "🟠 IPv6代理：$(GET_IPV6_PROXY_DESC)"
 	echo "🟠 WebRTC防泄漏：$(GET_WEBRTC_BLOCK_DESC)"
 	echo "🟠 黑名单数：域名 ${CURR_BAKD}条，IP/CIDR ${CURR_BAKI}条"
 	echo "🟠 白名单数：域名 ${CURR_WHTD}条，IP/CIDR ${CURR_WHTI}条"

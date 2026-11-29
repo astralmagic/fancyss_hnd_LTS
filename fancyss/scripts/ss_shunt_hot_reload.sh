@@ -553,6 +553,10 @@ hot_reload_apply() {
 
 	rm -f "${HOT_NEED_DNS_RELOAD_FILE}" >/dev/null 2>&1 || true
 	hot_require_ready || return 1
+	if type fss_shunt_needs_ipv6_inbound >/dev/null 2>&1 && fss_shunt_needs_ipv6_inbound; then
+		hot_log "当前启用了自定义IPv6出口策略（tproxy-in-v6），分流规则变更回退至安全重启以保证IPv6路由顺序。"
+		return 1
+	fi
 	hot_log "开始生成目标规则状态。"
 	hot_build_next_state || {
 		hot_log "生成目标规则状态失败。"

@@ -6962,6 +6962,15 @@ function conf2obj(obj, action) {
 	if (E("ss_basic_status_mode") && typeof obj["ss_basic_status_mode"] == "undefined") {
 		E("ss_basic_status_mode").value = "serve";
 	}
+	if (E("ss_basic_proxy_ipv6_outbound") && typeof obj["ss_basic_proxy_ipv6_outbound"] == "undefined") {
+		E("ss_basic_proxy_ipv6_outbound").value = "follow";
+	}
+	if (E("ss_basic_proxy_ipv6_priority") && typeof obj["ss_basic_proxy_ipv6_priority"] == "undefined") {
+		E("ss_basic_proxy_ipv6_priority").value = "override";
+	}
+	if (typeof refresh_ipv6_node_options == "function") {
+		refresh_ipv6_node_options(obj["ss_basic_proxy_ipv6_node"]);
+	}
 	if (E("ss_basic_block_webrtc_action") && typeof obj["ss_basic_block_webrtc_action"] == "undefined") {
 		E("ss_basic_block_webrtc_action").value = "reject";
 	}
@@ -7261,6 +7270,9 @@ function save() {
 	  "ss_basic_hy2_tfo_switch",
 	  "ss_basic_hy2_cg_opt",
 	  "ss_basic_shunt_ingress_mode",
+	  "ss_basic_proxy_ipv6_outbound",
+	  "ss_basic_proxy_ipv6_node",
+	  "ss_basic_proxy_ipv6_priority",
 	  "ss_basic_block_webrtc_action",
 	  "ss_basic_block_webrtc_node",
 	  "ss_basic_block_webrtc_ports"
@@ -7355,6 +7367,10 @@ function save() {
 	}
 	if (!check_shunt_rule_limits(shuntRulesState)) {
 		return false;
+	}
+	var ipv6NodeId = dbus["ss_basic_proxy_ipv6_node"] || "";
+	if (ipv6NodeId != (db_ss["ss_basic_proxy_ipv6_node"] || "") || !db_ss["ss_basic_proxy_ipv6_node_identity"]) {
+		dbus["ss_basic_proxy_ipv6_node_identity"] = get_node_identity(ipv6NodeId) || "";
 	}
 	dbus["ss_basic_shunt_default_node"] = "";
 	dbus["ss_basic_shunt_default_node_identity"] = "";
@@ -7950,7 +7966,11 @@ var PARTIAL_RELOAD_KEY_SCOPES = {
 	"ss_basic_block_resov": "dns",
 	"ss_basic_dns_serverx": "dns",
 	"ss_basic_chng_ipv6_drop_direc": "dns",
-	"ss_basic_chng_ipv6_drop_proxy": "dns"
+	"ss_basic_chng_ipv6_drop_proxy": "dns",
+	"ss_basic_proxy_ipv6": "full",
+	"ss_basic_proxy_ipv6_outbound": "full",
+	"ss_basic_proxy_ipv6_node": "full",
+	"ss_basic_proxy_ipv6_priority": "full"
 };
 
 function resolve_config_submit_action(post_dbus){
@@ -9067,11 +9087,41 @@ function verifyFields(r) {
 			push_data("dummy_script.sh", "", dbus_post, "2");
 		}
 	}
+	sync_ipv6_proxy_ui();
 	sync_chinadns_ipv6_drop_proxy_ui();
 	if (E("ACL_table")) {
 		sync_acl_udp_quic_labels();
 	}
 	refresh_shunt_ui();
+}
+function sync_ipv6_proxy_ui() {
+	var ipv6ProxyOn = E("ss_basic_proxy_ipv6") && E("ss_basic_proxy_ipv6").checked;
+	var ipv6Outbound = E("ss_basic_proxy_ipv6_outbound") ? String(E("ss_basic_proxy_ipv6_outbound").value || "follow") : "follow";
+	var currProxyMode = E("ss_basic_mode") ? String(E("ss_basic_mode").value || "") : "";
+	showhide("ss_basic_proxy_ipv6_outbound_row", ipv6ProxyOn);
+	showhide("ss_basic_proxy_ipv6_node_row", ipv6ProxyOn && ipv6Outbound == "node");
+	showhide("ss_basic_proxy_ipv6_priority_row", ipv6ProxyOn && ipv6Outbound != "follow" && currProxyMode == "7");
+	if (ipv6ProxyOn && ipv6Outbound == "node" && typeof refresh_ipv6_node_options == "function") {
+		refresh_ipv6_node_options();
+	}
+}
+function ipv6_proxy_is_reject_fw_ui(includeShuntOverride) {
+	var enabled = E("ss_basic_proxy_ipv6")
+		? !!E("ss_basic_proxy_ipv6").checked
+		: (db_ss["ss_basic_proxy_ipv6"] == "1");
+	if (!enabled) {
+		return false;
+	}
+	var outbound = E("ss_basic_proxy_ipv6_outbound")
+		? String(E("ss_basic_proxy_ipv6_outbound").value || "follow")
+		: String(db_ss["ss_basic_proxy_ipv6_outbound"] || "follow");
+	var mode = E("ss_basic_mode")
+		? String(E("ss_basic_mode").value || "")
+		: String(db_ss["ss_basic_mode"] || "");
+	var priority = E("ss_basic_proxy_ipv6_priority")
+		? String(E("ss_basic_proxy_ipv6_priority").value || "override")
+		: String(db_ss["ss_basic_proxy_ipv6_priority"] || "override");
+	return outbound == "reject" && (mode != "7" || (includeShuntOverride && priority != "fallback"));
 }
 function sync_chinadns_ipv6_drop_proxy_ui() {
 	var dropProxy = E("ss_basic_chng_ipv6_drop_proxy");
@@ -9079,18 +9129,26 @@ function sync_chinadns_ipv6_drop_proxy_ui() {
 		return;
 	}
 	var ipv6Proxy = E("ss_basic_proxy_ipv6") && E("ss_basic_proxy_ipv6").checked;
-	var tip = ipv6Proxy ? "当前已经开启ipv6代理，默认不过滤代理域名的ipv6解析" : "";
-	if (ipv6Proxy) {
+	var rejectFw = ipv6_proxy_is_reject_fw_ui(false);
+	var lockDrop = false;
+	var tip = "";
+	if (ipv6Proxy && rejectFw) {
+		dropProxy.checked = true;
+		lockDrop = true;
+		tip = "当前IPv6出口策略为【拦截并回退IPv4】，自动启用代理域名AAAA过滤";
+	} else if (ipv6Proxy) {
 		dropProxy.checked = false;
+		lockDrop = true;
+		tip = "当前已经开启ipv6代理，默认不过滤代理域名的ipv6解析";
 	}
-	dropProxy.disabled = ipv6Proxy;
+	dropProxy.disabled = lockDrop;
 	dropProxy.title = tip;
-	dropProxy.style.cursor = ipv6Proxy ? "not-allowed" : "pointer";
+	dropProxy.style.cursor = lockDrop ? "not-allowed" : "pointer";
 	var $td = $(dropProxy).closest("td");
 	if ($td.length) {
 		$td.attr("title", tip);
-		$td.css("cursor", ipv6Proxy ? "not-allowed" : "");
-		$td.find("a").last().attr("title", tip).css("cursor", ipv6Proxy ? "not-allowed" : "");
+		$td.css("cursor", lockDrop ? "not-allowed" : "");
+		$td.find("a").last().attr("title", tip).css("cursor", lockDrop ? "not-allowed" : "");
 	}
 }
 function update_visibility() {
@@ -9204,6 +9262,7 @@ function update_visibility() {
 		$(".chng").hide();
 		$(".smrt").hide();
 	}
+	sync_ipv6_proxy_ui();
 	sync_chinadns_ipv6_drop_proxy_ui();
 	showhide("ss_dnsmasq_cus", E("ss_basic_dns_serverx").checked == false);
 	var webrtcBlock = E("ss_basic_block_webrtc") && E("ss_basic_block_webrtc").checked;
@@ -9215,6 +9274,39 @@ function update_visibility() {
 	if (webrtcBlock && webrtcAction == "proxy" && typeof refresh_webrtc_node_options == "function") {
 		refresh_webrtc_node_options();
 	}
+}
+
+function refresh_ipv6_node_options(preferredValue) {
+	var sel = E("ss_basic_proxy_ipv6_node");
+	if (!sel) {
+		return;
+	}
+	var currentVal = (typeof preferredValue != "undefined" && preferredValue !== null)
+		? String(preferredValue)
+		: (sel.value || (typeof db_ss != "undefined" && db_ss["ss_basic_proxy_ipv6_node"] ? String(db_ss["ss_basic_proxy_ipv6_node"]) : ""));
+	var nodes = (typeof get_shunt_supported_target_nodes == "function" && typeof ss_nodes != "undefined")
+		? get_shunt_supported_target_nodes()
+		: [];
+	sel.innerHTML = "";
+	var addOpt = function(val, text) {
+		var opt = document.createElement("option");
+		opt.value = val;
+		opt.textContent = text;
+		sel.appendChild(opt);
+	};
+	addOpt("", "请选择支持 Xray 的节点");
+	var found = (currentVal === "");
+	for (var i = 0; i < nodes.length; i++) {
+		var item = nodes[i];
+		if (String(item.id) === currentVal) {
+			found = true;
+		}
+		addOpt(String(item.id), String(item.label));
+	}
+	if (!found && currentVal !== "") {
+		addOpt(currentVal, "节点 #" + currentVal + "（已保存）");
+	}
+	sel.value = currentVal;
 }
 
 function refresh_webrtc_node_options(preferredValue) {
@@ -14495,10 +14587,16 @@ function change_select_width(o, p, cfg) {
 }
 
 function status_ipv6_enabled() {
-	if (E("ss_basic_proxy_ipv6")) {
-		return !!E("ss_basic_proxy_ipv6").checked;
+	var enabled = E("ss_basic_proxy_ipv6")
+		? !!E("ss_basic_proxy_ipv6").checked
+		: (db_ss["ss_basic_proxy_ipv6"] == "1");
+	if (!enabled) {
+		return false;
 	}
-	return db_ss["ss_basic_proxy_ipv6"] == "1";
+	if (typeof ipv6_proxy_is_reject_fw_ui == "function" && ipv6_proxy_is_reject_fw_ui(true)) {
+		return false;
+	}
+	return true;
 }
 
 function set_ss_status_layout(ipv6Mode) {
@@ -14537,7 +14635,7 @@ function update_ss_status_tip(ipv4Line, ipv6Line, ipv6Mode) {
 		&& ipv6Line.indexOf("Waiting") == -1
 		&& ipv6Line.indexOf("等待") == -1;
 	if (ipv4Ok && ipv6Fail) {
-		set_ss_status_tip("你的代理节点可能不支持ipv6，建议关闭ipv6代理。");
+		set_ss_status_tip("你的代理节点可能不支持ipv6，建议关闭ipv6代理，或改用【拦截并回退IPv4】/【指定IPv6出口节点】。");
 	} else {
 		set_ss_status_tip("");
 	}
@@ -16748,6 +16846,19 @@ function toggleKeyMask(o, show){
 									["once", "once 按次启动"],
 									["", "兼容模式"]
 								];
+								var option_ipv6_outbound = [
+									["follow", "跟随当前主节点 / 分流规则"],
+									["node", "指定 IPv6 出口节点"],
+									["reject", "拦截并回退 IPv4（防泄漏）"],
+									["direct", "直连放行（direct）"]
+								];
+								var option_ipv6_node = [
+									["", "请选择支持 Xray 的节点"]
+								];
+								var option_ipv6_priority = [
+									["override", "统一出口（优先于分流规则，推荐）"],
+									["fallback", "仅作默认兜底（低于分流规则）"]
+								];
 								var option_webrtc_action = [
 									["reject", "直接拦截（彻底防泄漏，可能影响语音/视频）"],
 									["proxy", "通过节点转发（保持语音/视频可用）"]
@@ -17923,6 +18034,9 @@ function toggleKeyMask(o, show){
 															{ title: '节点管理页面隐藏服务器地址', id:'ss_basic_noserver', func:'v', type:'checkbox', value:false},
 															{ td: '<tr><td class="smth" style="font-weight: bold;" colspan="2">代理行为</td></tr>'},
 															{ title: '开启ipv6代理', id:'ss_basic_proxy_ipv6', hint:'146', type:'checkbox', func:'u', value:false},
+															{ title: 'IPv6出口策略', rid:'ss_basic_proxy_ipv6_outbound_row', hint:'146', id:'ss_basic_proxy_ipv6_outbound', type:'select', func:'u', style:'width:auto', options:option_ipv6_outbound, value:'follow'},
+															{ title: 'IPv6出口节点', rid:'ss_basic_proxy_ipv6_node_row', hint:'146', id:'ss_basic_proxy_ipv6_node', type:'select', style:'width:auto', options:option_ipv6_node, value:''},
+															{ title: '分流模式IPv6优先级', rid:'ss_basic_proxy_ipv6_priority_row', hint:'146', id:'ss_basic_proxy_ipv6_priority', type:'select', func:'u', style:'width:auto', options:option_ipv6_priority, value:'override'},
 															{ title: 'New Bing模式', id:'ss_basic_proxy_newb', hint:'149', type:'checkbox', value:true},
 															{ title: '开启WebRTC防泄漏', id:'ss_basic_block_webrtc', hint:'157', type:'checkbox', func:'u', value:false},
 															{ title: 'WebRTC处理行为', rid:'ss_basic_block_webrtc_action_row', hint:'157', id:'ss_basic_block_webrtc_action', type:'select', func:'u', style:'width:auto', options:option_webrtc_action, value:'reject'},

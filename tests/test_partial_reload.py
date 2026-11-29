@@ -242,6 +242,7 @@ class BackendPartialReloadTests(unittest.TestCase):
             for fn in [
                 "reload_cron_only",
                 "reload_status_only",
+                "restore_firewall_ipv6_mode",
                 "reload_iptables_only",
                 "reload_ipset_wb_only",
                 "reload_dnsmasq_only",

@@ -951,10 +951,19 @@ function openssHint(itemNum, flag) {
 		statusmenu += "2. 当本地没有启用ipv6功能，如果可信DNS查询到AAAA记录，会导致本地直连访问，但是却无法访达。<br />";
 		_caption = "说明";
 	} else if (itemNum == 146) {
-		width = "600px";
-		statusmenu =  "勾选此处后，fancyss将劫持ipv6流量，并将匹配的流量进行代理<br /><br />";
-		statusmenu += "1. 请确保你的代理节点支持ipv6，可以是纯ipv6，也可以是ipv4 + ipv6双栈。如果节点不支持ipv6，可能会导致海外网站无法访问。<br /><br />";
-		statusmenu += "2. 此处勾选后，DNS设定中，AAAA记录的过滤行为将会自动变更，将不再过滤海外域名的ipv6解析。<br /><br />";
+		width = "720px";
+		statusmenu = "<div style='padding-left:16px;padding-right:16px;line-height:1.6'>";
+		statusmenu += "<b>IPv6 代理与出口策略：</b><br /><br />";
+		statusmenu += "勾选后可按需处理局域网 IPv6 流量，解决节点不支持 IPv6 时直接从 WAN 口泄漏的问题。<br /><br />";
+		statusmenu += "1. <b>IPv6 出口策略</b>：<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>跟随当前主节点 / 分流规则（follow）</b>：与原有行为一致，命中代理规则的 IPv6 流量随当前主节点或分流规则转发；要求节点本身支持 IPv6。<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>指定 IPv6 出口节点（node）</b>：将命中的 IPv6 流量通过独立透明代理端口（3334）转发至指定的双栈/IPv6 节点（如 WARP 或独立双栈落地）。支持 <b>Xray 分流模式</b> 以及所有 <b>Xray 驱动的单节点模式</b>（SS/VMess/VLESS/Trojan/Hysteria2）；若主核心不支持 Xray 或指定节点不可用，将自动安全回退为【拦截并回退 IPv4】以防泄漏。<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>拦截并回退 IPv4（reject，防泄漏）</b>：保留国内/白名单/内网 IPv6 直连，对启用代理的主机按全部端口拦截非直连 IPv6 TCP/UDP，客户端可回退到 IPv4。单节点模式同步过滤代理域名 AAAA。Xray 分流模式保留 AAAA，让命中入口的流量先按显式 DIRECT / REJECT 规则处理。<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>直连放行（direct）</b>：保留 AAAA 解析并放行 IPv6 直连（在 Xray 分流模式下配合「仅作默认兜底」可实现分流命中走节点、未命中直连）。<br /><br />";
+		statusmenu += "2. <b>分流模式 IPv6 优先级</b>（仅 Xray 分流模式且非 follow 时生效）：<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>统一出口（优先于分流规则，推荐）</b>：除用户显式配置的 DIRECT / REJECT 规则和国内直连外，所有代理 IPv6 统一走指定 IPv6 出口，避免个别分流节点不支持 IPv6 导致断连。<br />";
+		statusmenu += "&nbsp;&nbsp;&nbsp;&nbsp;• <b>仅作默认兜底（低于分流规则）</b>：先按分流规则匹配对应节点，仅未命中规则的默认 IPv6 流量走指定 IPv6 出口。";
+		statusmenu += "</div>";
 		_caption = "说明：";
 	} else if (itemNum == 147) {
 		width = "500px";
