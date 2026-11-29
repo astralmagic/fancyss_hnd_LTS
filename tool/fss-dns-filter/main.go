@@ -225,10 +225,10 @@ func ipv6AnswerIPSetCommands(packet []byte) (string, error) {
 		if addr.Is4In6() || !addr.IsGlobalUnicast() {
 			continue
 		}
-		// Zero means permanent to ipset. Allow one second for zero-TTL answers.
-		const maxIPSetTimeout = 2147483
-		ttl := max(1, min(binary.BigEndian.Uint32(packet[end+4:end+8]), maxIPSetTimeout))
-		fmt.Fprintf(&commands, "add fss_shunt_dns6 %s timeout %d\n", addr, ttl)
+		// Keep short DNS TTLs from expiring the per-packet UDP match immediately.
+		const minIPSetTimeout, maxIPSetTimeout = 300, 2147483
+		ttl := max(minIPSetTimeout, min(binary.BigEndian.Uint32(packet[end+4:end+8]), maxIPSetTimeout))
+		fmt.Fprintf(&commands, "add fss_shunt_dns_net6 %s timeout %d\n", addr, ttl)
 	}
 	return commands.String(), nil
 }

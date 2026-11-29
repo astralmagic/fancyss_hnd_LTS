@@ -847,6 +847,7 @@ restore_firewall_ipv6_mode
         code = "\n".join([
             extract_shell_function(SHUNT_SH, "fss_shunt_emit_ipv6_ingress_cidrs"),
             extract_shell_function(SSCONFIG, "prepare_shunt_ipv6_ingress"),
+            extract_shell_function(SSCONFIG, "commit_shunt_ipv6_ingress"),
             extract_shell_function(SSCONFIG, "init_shunt_chain_v6"),
         ])
         with tempfile.TemporaryDirectory() as tmp:
@@ -861,13 +862,27 @@ FSS_SHUNT_RUNTIME_DIR="$ROOT"
 FSS_SHUNT_RUNTIME_ACTIVE_FILE="$ROOT/active"
 FSS_SHUNT_RUNTIME_IPV6_FILE="$ROOT/ipv6"
 ss_basic_proxy_ipv6=1 mangle=1
-ipset() { cat > "$ROOT/restore"; }
+ipset() {
+    case "$*" in
+        'save fss_shunt_dns6')
+            printf '%s\n' 'create fss_shunt_dns6 hash:ip family inet6 timeout 300' \
+                'add fss_shunt_dns6 2001:db8:4::1 timeout 42' 'add fss_shunt_dns6 2001:db8:4::2 timeout 0'
+            ;;
+        '-R -!') cat > "$ROOT/restore" ;;
+        '-R') cat > "$ROOT/commit" ;;
+        '-X fss_shunt_dns6') [ -f "$ROOT/commit" ] && touch "$ROOT/old_removed" ;;
+        *) return 1 ;;
+    esac
+}
 fss_shunt_export_ip_assets() { [ "$1" = testgeo ] && printf '2001:db8:3::/48\n' > "$2"; }
 get_shunt_ingress_mode() { printf '%s\n' "$ingress"; }
 get_tproxy_port6() { echo 3334; }
 ensure_chain6() { :; }
 append_if_not_exists6() { printf '%s\n' "$*"; }
 prepare_shunt_ipv6_ingress
+[ ! -f "$ROOT/old_removed" ]
+commit_shunt_ipv6_ingress
+[ -f "$ROOT/old_removed" ]
 for ingress in 3 5; do
     init_shunt_chain_v6 > "$ROOT/chain.$ingress"
 done
@@ -879,6 +894,10 @@ init_shunt_chain_v6 > "$ROOT/chain.off"
             restore = (root / "restore").read_text()
             self.assertIn("add fss_shunt_rule6_tmp 2001:db8:1::/48", restore)
             self.assertIn("add fss_shunt_rule6_tmp 2001:db8:3::/48", restore)
+            self.assertIn("create fss_shunt_dns_net6 hash:net family inet6 timeout 300", restore)
+            self.assertIn("add fss_shunt_dns_net6 2001:db8:4::1 timeout 42", restore)
+            self.assertIn("add fss_shunt_dns_net6 2001:db8:4::2 timeout 1", restore)
+            self.assertNotIn("hash:ip", restore)
             self.assertNotIn("192.0.2", restore)
             self.assertNotIn("2001:db8:2", restore)
             for mode in (3, 5):
@@ -886,7 +905,7 @@ init_shunt_chain_v6 > "$ROOT/chain.off"
                 for table, action in (("nat", "REDIRECT"), ("mangle", "TPROXY"), ("filter", "REJECT")):
                     table_rules = [line for line in rules if line.startswith(f"{table} ")]
                     self.assertIn(f"fss_shunt_rule6 dst -j {action}", table_rules[0])
-                    self.assertIn(f"fss_shunt_dns6 dst -j {action}", table_rules[1])
+                    self.assertIn(f"fss_shunt_dns_net6 dst -j {action}", table_rules[1])
                     self.assertTrue(any(" -j RETURN" in line for line in table_rules[2:]))
             self.assertNotIn("fss_shunt_", (root / "chain.off").read_text())
 
@@ -914,10 +933,16 @@ kill() { touch "$ROOT/killed"; }
 kill_used_port
 [ ! -f "$ROOT/killed" ]
 prepare_shunt_ipv6_dns_filter
-[ ! -f "$FSS_SHUNT_DNS_READY_FILE" ]
+[ -f "$FSS_SHUNT_DNS_READY_FILE" ]
 [ "$FSS_SHUNT_DNS_UPSTREAM_PORT" != 7914 ]
 [ "$FSS_SHUNT_DNS_UPSTREAM_PORT" != 7913 ]
 start_shunt_ipv6_dns_filter
+get_avail_ports() {
+    [ "$1" -ge 10 ] || return 1
+    printf '%s\n' 10085 2051 2052 2055 2056 3333 3334 7913 23456 10086
+}
+prepare_shunt_ipv6_dns_filter
+[ "$FSS_SHUNT_DNS_UPSTREAM_PORT" = 10086 ]
 ss_basic_proxy_ipv6=0
 prepare_shunt_ipv6_dns_filter
 [ -z "$FSS_SHUNT_DNS_UPSTREAM_PORT" ]
@@ -926,6 +951,46 @@ prepare_shunt_ipv6_dns_filter
             result = subprocess.run(["sh", "-ec", code + "\n" + script], check=True, capture_output=True,
                                     text=True, env=dict(os.environ, ROOT=tmp))
             self.assertRegex(result.stdout, r"-listen \[::\]:7913 -upstream 127\.0\.0\.1:[0-9]+")
+
+    def test_node_direct_dns_refresh_preserves_firewall_readiness(self):
+        code = "\n".join(extract_shell_function(SSCONFIG, name) for name in [
+            "refresh_node_direct_dns", "start_dns_x", "prepare_shunt_ipv6_dns_filter", "start_shunt_ipv6_dns_filter",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            script = r"""
+ss_basic_enable=1 ss_basic_mode=7 ss_basic_proxy_ipv6=1 ss_basic_dns_serverx=0
+FSS_SHUNT_DNS_IPV6_FILE="$ROOT/dns.tsv"
+FSS_SHUNT_DNS_READY_FILE="$ROOT/dns.ready"
+printf 'force\tdomain:example.test\n' > "$FSS_SHUNT_DNS_IPV6_FILE"
+refresh_node_direct_domain_file() { :; }
+stop_dns_process() { :; }
+restart_dnsmasq() { :; }
+fss_require_shunt_lib() { :; }
+fss_require_base_dns() { :; }
+set_default() { :; }
+get_runtime_proxy_mode() { echo 7; }
+get_avail_ports() { echo 10086; }
+fss_airport_special_active_labels_by_plan() { :; }
+proxy_core_supports_udp() { :; }
+start_chinadns_ng() { [ "$FSS_SHUNT_DNS_UPSTREAM_PORT" = 10086 ]; }
+start_smartdns() { [ "$FSS_SHUNT_DNS_UPSTREAM_PORT" = 10086 ]; }
+echo_date() { :; }
+run() { :; }
+run_bg() { printf '%s\n' "$*" >> "$ROOT/started"; }
+detect_running_status3() { :; }
+for ss_basic_dns_plan in 1 2; do
+    printf 'active firewall\n' > "$FSS_SHUNT_DNS_READY_FILE"
+    refresh_node_direct_dns
+    [ "$(cat "$FSS_SHUNT_DNS_READY_FILE")" = 'active firewall' ]
+done
+rm "$FSS_SHUNT_DNS_READY_FILE"
+refresh_node_direct_dns
+[ ! -e "$FSS_SHUNT_DNS_READY_FILE" ]
+"""
+            subprocess.run(["sh", "-ec", code + "\n" + script], check=True, env=dict(os.environ, ROOT=tmp))
+            starts = (Path(tmp) / "started").read_text().splitlines()
+            self.assertEqual(len(starts), 3)
+            self.assertTrue(all(line.endswith(f"-ingress-ready {tmp}/dns.ready") for line in starts))
 
     def test_subscription_moves_exit_without_changing_primary(self):
         subscribe = ROOT / "fancyss/scripts/ss_node_subscribe.sh"

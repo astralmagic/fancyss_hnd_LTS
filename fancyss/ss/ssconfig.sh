@@ -2519,7 +2519,13 @@ prepare_shunt_ipv6_ingress() {
 	(
 		printf '%s\n' 'create fss_shunt_rule6 hash:net family inet6' 'create fss_shunt_rule6_tmp hash:net family inet6' 'flush fss_shunt_rule6_tmp'
 		fss_shunt_emit_ipv6_ingress_cidrs || exit 1
-		printf '%s\n' 'create fss_shunt_dns6 hash:ip family inet6 timeout 300' 'COMMIT'
+		printf '%s\n' 'create fss_shunt_dns_net6 hash:net family inet6 timeout 300'
+		# Preserve cached addresses from the earlier hash:ip set until the firewall switches over.
+		ipset save fss_shunt_dns6 2>/dev/null | awk '
+			$1 == "add" && $2 == "fss_shunt_dns6" && $4 == "timeout" && $5 ~ /^[0-9]+$/ {
+				printf "add fss_shunt_dns_net6 %s timeout %d\n", $3, ($5 > 0 ? $5 : 1)
+			}'
+		printf '%s\n' 'COMMIT'
 	) > "${stage}" && ipset -R -! < "${stage}" >/dev/null 2>&1
 	local result=$?
 	rm -f "${stage}"
@@ -2529,7 +2535,8 @@ prepare_shunt_ipv6_ingress() {
 
 commit_shunt_ipv6_ingress() {
 	printf '%s\n' 'swap fss_shunt_rule6_tmp fss_shunt_rule6' 'destroy fss_shunt_rule6_tmp' 'COMMIT' |
-		ipset -R >/dev/null 2>&1
+		ipset -R >/dev/null 2>&1 || return 1
+	ipset -X fss_shunt_dns6 >/dev/null 2>&1 || true
 }
 
 prepare_shunt_ipv6_dns_filter() {
@@ -2544,12 +2551,11 @@ prepare_shunt_ipv6_dns_filter() {
 		return 1
 	fi
 	# Reserve the public DNS and proxy listeners even before they have started.
-	FSS_SHUNT_DNS_UPSTREAM_PORT="$(get_avail_ports 9 | awk '$1 >= 2000 && $1 <= 65000 && $1 !~ /^(2051|2052|2055|2056|3333|3334|7913|23456)$/ {print; exit}')"
+	FSS_SHUNT_DNS_UPSTREAM_PORT="$(get_avail_ports 10 | awk '$1 >= 2000 && $1 <= 65000 && $1 !~ /^(2051|2052|2055|2056|3333|3334|7913|10085|23456)$/ {print; exit}')"
 	if [ -z "${FSS_SHUNT_DNS_UPSTREAM_PORT}" ]; then
 		echo_date "错误：无法为分流 IPv6 DNS 上游选择空闲端口。"
 		return 1
 	fi
-	rm -f "${FSS_SHUNT_DNS_READY_FILE}" || return 1
 	FSS_SHUNT_DNS_FILTER_ACTIVE=1
 }
 
@@ -6551,7 +6557,7 @@ flush_ipset() {
 		while IFS= read -r set_name
 		do
 			case "${set_name}" in
-			ignlist|ignlist6|white_list|white_list6|white_static|white_static6|black_list|black_list6|black_static|black_static6|chnlist|chnlist6|gfwlist|gfwlist6|router|router6|chnroute|chnroute6|fss_shunt_rule6|fss_shunt_rule6_tmp|fss_shunt_dns6)
+			ignlist|ignlist6|white_list|white_list6|white_static|white_static6|black_list|black_list6|black_static|black_static6|chnlist|chnlist6|gfwlist|gfwlist6|router|router6|chnroute|chnroute6|fss_shunt_rule6|fss_shunt_rule6_tmp|fss_shunt_dns6|fss_shunt_dns_net6)
 				printf 'flush %s\ndestroy %s\n' "${set_name}" "${set_name}" >> "${restore_file}"
 				;;
 			esac
@@ -6589,7 +6595,7 @@ EOF
 
 		ipset -F chnroute >/dev/null 2>&1 && ipset -X chnroute >/dev/null 2>&1
 		ipset -F chnroute6 >/dev/null 2>&1 && ipset -X chnroute6 >/dev/null 2>&1
-		for set_name in fss_shunt_rule6 fss_shunt_rule6_tmp fss_shunt_dns6; do
+		for set_name in fss_shunt_rule6 fss_shunt_rule6_tmp fss_shunt_dns6 fss_shunt_dns_net6; do
 			ipset -F "${set_name}" >/dev/null 2>&1 && ipset -X "${set_name}" >/dev/null 2>&1
 		done
 	fi
@@ -7848,7 +7854,7 @@ init_shunt_chain_v6() {
 	ensure_chain6 mangle SHADOWSOCKS6_SHU || return 1
 	ensure_chain6 filter SHADOWSOCKS6_SHU || return 1
 	if [ "${FSS_SHUNT_IPV6_INGRESS_ACTIVE:-}" = "1" ]; then
-		for set_name in fss_shunt_rule6 fss_shunt_dns6; do
+		for set_name in fss_shunt_rule6 fss_shunt_dns_net6; do
 			append_if_not_exists6 nat -A SHADOWSOCKS6_SHU -p tcp -m set --match-set "${set_name}" dst -j REDIRECT --to-ports "${tproxy_port6}" || return 1
 			if [ "${mangle}" = "1" ]; then
 				append_if_not_exists6 mangle -A SHADOWSOCKS6_SHU -p udp -m set --match-set "${set_name}" dst -j TPROXY --on-port "${tproxy_port6}" --tproxy-mark 0x07 || return 1
@@ -9012,6 +9018,11 @@ apply_ss() {
 		echo_date "IPv6 filter 表不可用，保留当前服务和出口配置，中止启动。"
 		return 1
 	fi
+	# DNS-only refreshes keep the installed firewall and its readiness marker.
+	if ! rm -f "${FSS_SHUNT_DNS_READY_FILE}"; then
+		echo_date "错误：无法重置分流 IPv6 DNS 引流状态。"
+		return 1
+	fi
 	if [ "${ss_basic_status}" == "1" ];then
 		FSS_FAIL_CLOSED_RESTART="1"
 		if shunt_hot_restart_eligible; then
@@ -9910,7 +9921,7 @@ restart)
 	;;
 flush_nat)
 		set_lock
-		flush_iptables
+		rm -f "${FSS_SHUNT_DNS_READY_FILE}" && flush_iptables
 		unset_lock
 		;;
 start_nat)

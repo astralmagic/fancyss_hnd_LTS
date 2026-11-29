@@ -176,7 +176,7 @@ func TestRelayKeepsAAndUnmatchedAAAA(t *testing.T) {
 				marks = nil
 				marksMu.Unlock()
 				if tc.mark {
-					if len(got) != 1 || got[0] != "add fss_shunt_dns6 2001:db8::1 timeout 60\n" {
+					if len(got) != 1 || got[0] != "add fss_shunt_dns_net6 2001:db8::1 timeout 300\n" {
 						t.Fatalf("unexpected ingress commands for %s: %q", tc.name, got)
 					}
 				} else if len(got) > 0 {
@@ -205,5 +205,32 @@ func TestForcedAnswerWaitsForFirewall(t *testing.T) {
 	}
 	if err := markIPv6Ingress(upstreamAnswer(query("forced.example", 1), 1), ready); err != nil {
 		t.Fatalf("response without IPv6 addresses should pass, got %v", err)
+	}
+}
+
+func TestIngressTimeoutKeepsShortAnswersRoutable(t *testing.T) {
+	request := query("forced.example", 28)
+	for _, test := range []struct {
+		name string
+		ttl  uint32
+		want string
+	}{
+		{"zero TTL", 0, "300"},
+		{"SmartDNS stale reply", 3, "300"},
+		{"regular TTL", 900, "900"},
+		{"ipset timeout limit", ^uint32(0), "2147483"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply := upstreamAnswer(request, 28)
+			ttl := reply[len(request)+6 : len(request)+10]
+			binary.BigEndian.PutUint32(ttl, test.ttl)
+			commands, err := ipv6AnswerIPSetCommands(reply)
+			if want := "add fss_shunt_dns_net6 2001:db8::1 timeout " + test.want + "\n"; err != nil || commands != want {
+				t.Fatalf("ingress commands = %q, err = %v, want %q", commands, err, want)
+			}
+			if got := binary.BigEndian.Uint32(ttl); got != test.ttl {
+				t.Fatalf("DNS TTL changed from %d to %d", test.ttl, got)
+			}
+		})
 	}
 }
