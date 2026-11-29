@@ -1171,6 +1171,149 @@ cat "$DIR/map"
             "CycleGroupExit\tGroupB\tgroup",
         ])
 
+    def test_upgrade_invalidates_legacy_schema2_parsed_subscription_cache(self):
+        cache_dir = self.work / "parsed_cache"
+        cache_dir.mkdir()
+        sub_hash = "abcd1234"
+        (cache_dir / f"sub_{sub_hash}.txt").write_text('{"name":"Exit","type":"4"}\n')
+        (cache_dir / f"sub_{sub_hash}.meta").write_text(
+            "schema_version=2\n"
+            "exclude_keywords=\n"
+            "include_keywords=\n"
+            "sub_mode=2\n"
+            "sub_ai=0\n"
+            "keep_info_node=0\n"
+            "hy2_up=\n"
+            "hy2_dl=\n"
+            "hy2_tfo_switch=0\n"
+            "hy2_cg_opt=0\n"
+            "airport_map_sig=sig1\n"
+            "has_ai_sensitive=0\n"
+            "has_hy2_sensitive=0\n"
+        )
+        schema_line = [
+            line for line in SUBSCRIBE_PATH.read_text(encoding="utf-8").splitlines()
+            if line.startswith("SUB_PARSED_CACHE_META_SCHEMA=")
+        ][0]
+        self.assertEqual(schema_line, 'SUB_PARSED_CACHE_META_SCHEMA="3"')
+        self.run_shell({}, [(SUBSCRIBE_PATH, [
+            "sub_get_parsed_cache_file",
+            "sub_get_parsed_cache_meta_file",
+            "sub_parsed_cache_meta_matches",
+            "sub_restore_from_parsed_cache",
+        ])], f"""
+SUB_PARSED_CACHE_DIR="{cache_dir}"
+{schema_line}
+KEY_WORDS_1_RAW=""
+KEY_WORDS_2_RAW=""
+SUB_MODE="2"
+SUB_AI="0"
+SUB_KEEP_INFO_NODE="0"
+HY2_UP_SPEED=""
+HY2_DL_SPEED=""
+HY2_TFO_SWITCH="0"
+HY2_CG_OPT="0"
+sub_get_effective_sub_ai() {{ echo "0"; }}
+sub_get_effective_hy2_context() {{ printf '\\n\\n0\\n0\\n'; }}
+sub_get_airport_mapping_signature() {{ echo "sig1"; }}
+# Legacy schema_version=2 cache must be rejected on upgrade
+if sub_parsed_cache_meta_matches "{sub_hash}"; then exit 1; fi
+if sub_restore_from_parsed_cache "{sub_hash}" "abcd" "1" "clash-yaml" ""; then exit 1; fi
+# Schema_version=3 cache with matching parameters is accepted
+sed 's/^schema_version=2$/schema_version=3/' "{cache_dir}/sub_{sub_hash}.meta" > "{cache_dir}/sub_{sub_hash}.meta.new"
+mv -f "{cache_dir}/sub_{sub_hash}.meta.new" "{cache_dir}/sub_{sub_hash}.meta"
+sub_parsed_cache_meta_matches "{sub_hash}"
+""")
+
+    def test_clash_bare_dash_with_4_space_and_1_space_field_indent_preserves_dialer_proxy(self):
+        yaml_file = self.work / "indent_bare.yaml"
+        yaml_file.write_text(
+            "proxies:\n"
+            "  -\n"
+            "      name: \"Indent4Exit\"\n"
+            "      type: vless\n"
+            "      server: jp.example.com\n"
+            "      port: 443\n"
+            "      dialer-proxy: \"Relay\"\n"
+            "  -\n"
+            "   name: \"Indent1Exit\"\n"
+            "   type: vless\n"
+            "   server: us.example.com\n"
+            "   port: 443\n"
+            "   dialer-proxy: \"Relay\"\n"
+            "  - {name: \"Relay\", type: trojan, server: hk.example.com, port: 443, password: pw}\n",
+            encoding="utf-8",
+        )
+        norm_file = self.work / "indent_norm.yaml"
+        parsed_file = self.work / "indent_parsed.jsonl"
+        parsed_file.write_text("\n".join([
+            json.dumps({"name": "Indent4Exit", "type": "4"}),
+            json.dumps({"name": "Indent1Exit", "type": "4"}),
+            json.dumps({"name": "Relay", "type": "5"}),
+        ]) + "\n", encoding="utf-8")
+        out = self.run_shell({}, [(SUBSCRIBE_PATH, [
+            "sub_normalize_clash_yaml_bare_dash_items",
+            "sub_extract_clash_dialer_proxy_map",
+            "sub_annotate_parsed_nodes_with_clash_dialer",
+        ])], f"""
+sub_normalize_clash_yaml_bare_dash_items "{yaml_file}" "{norm_file}"
+sub_extract_clash_dialer_proxy_map "{norm_file}" "$DIR/map"
+cat "$DIR/map"
+sub_annotate_parsed_nodes_with_clash_dialer "{norm_file}" "{parsed_file}"
+""")
+        norm_text = norm_file.read_text(encoding="utf-8")
+        self.assertIn('  -   name: "Indent4Exit"\n', norm_text)
+        self.assertIn('  - name: "Indent1Exit"\n', norm_text)
+        self.assertIn('    dialer-proxy: "Relay"\n', norm_text)
+        self.assertEqual(out.splitlines(), [
+            "Indent4Exit\tRelay\tproxy",
+            "Indent1Exit\tRelay\tproxy",
+        ])
+        rows = {r["name"]: r for r in (json.loads(l) for l in parsed_file.read_text().splitlines() if l.strip())}
+        self.assertEqual(rows["Indent4Exit"]["_clash_dialer_proxy_raw"], "Relay")
+        self.assertEqual(rows["Indent4Exit"]["_dialer_proxy_unresolved"], "1")
+        self.assertEqual(rows["Indent1Exit"]["_clash_dialer_proxy_raw"], "Relay")
+        self.assertEqual(rows["Indent1Exit"]["_dialer_proxy_unresolved"], "1")
+
+    def test_clash_yaml_with_utf8_bom_preserves_dialer_proxy_and_bare_dash(self):
+        yaml_flow = self.work / "bom_flow.yaml"
+        yaml_flow.write_bytes(
+            b"\xef\xbb\xbf"
+            + (
+                "proxies:\n"
+                "  - {name: \"中转香港\", type: trojan, server: hk.example.com, port: 443, password: pw}\n"
+                "  - {name: \"落地日本\", type: vless, server: jp.example.com, port: 443, dialer-proxy: \"中转香港\"}\n"
+            ).encode("utf-8")
+        )
+        yaml_bare = self.work / "bom_bare.yaml"
+        yaml_bare.write_bytes(
+            b"\xef\xbb\xbf"
+            + (
+                "proxies:\n"
+                "  -\n"
+                "      name: \"BOMBareExit\"\n"
+                "      type: vless\n"
+                "      server: jp.example.com\n"
+                "      port: 443\n"
+                "      dialer-proxy: \"Relay\"\n"
+            ).encode("utf-8")
+        )
+        norm_bare = self.work / "bom_bare_norm.yaml"
+        out = self.run_shell({}, [(SUBSCRIBE_PATH, [
+            "sub_normalize_clash_yaml_bare_dash_items",
+            "sub_extract_clash_dialer_proxy_map",
+        ])], f"""
+sub_extract_clash_dialer_proxy_map "{yaml_flow}" "$DIR/map_flow"
+cat "$DIR/map_flow"
+sub_normalize_clash_yaml_bare_dash_items "{yaml_bare}" "{norm_bare}"
+sub_extract_clash_dialer_proxy_map "{norm_bare}" "$DIR/map_bare"
+cat "$DIR/map_bare"
+""")
+        self.assertEqual(out.splitlines(), [
+            "落地日本\t中转香港\tproxy",
+            "BOMBareExit\tRelay\tproxy",
+        ])
+
     def test_web_ui_keeps_dialer_row_visible_for_non_xray_node_with_unresolved_binding(self):
         js_check = r"""
 const assert = require('node:assert/strict');

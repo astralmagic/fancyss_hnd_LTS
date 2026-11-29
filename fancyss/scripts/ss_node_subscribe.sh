@@ -24,7 +24,7 @@ SUB_RAW_CACHE_DIR="/koolshare/configs/fancyss/subscribe_cache/raw"
 SUB_PARSED_CACHE_DIR="/koolshare/configs/fancyss/subscribe_cache/parsed"
 # 订阅缓存的 raw / parsed / meta 都放在持久化目录。
 # 每次调整 meta 结构或缓存判定语义时，递增 schema 即可触发重建。
-SUB_PARSED_CACHE_META_SCHEMA="2"
+SUB_PARSED_CACHE_META_SCHEMA="3"
 SUB_STORAGE_SCHEMA=""
 SUB_SCHEMA2_NATIVE_INITIALIZED=0
 NODES_SEQ=""
@@ -3952,12 +3952,14 @@ sub_apply_shunt_reference_rewrite(){
 sub_normalize_clash_yaml_bare_dash_items(){
 	local yaml_file="$1"
 	local out_file="$2"
+	local bom=""
 
 	[ -f "${yaml_file}" ] && [ -n "${out_file}" ] || return 1
-	grep -Eq '^[[:space:]]*proxies[[:space:]]*:' "${yaml_file}" 2>/dev/null || return 1
+	grep -Fq 'proxies' "${yaml_file}" 2>/dev/null || return 1
 	grep -Eq '^[[:space:]]*-[[:space:]]*(#.*)?$' "${yaml_file}" 2>/dev/null || return 1
+	bom="$(printf '\357\273\277')"
 
-	awk '
+	LC_ALL=C awk -v bom="${bom}" '
 		function trim(s) {
 			sub(/^[ \t\r\n]+/, "", s)
 			sub(/[ \t\r\n]+$/, "", s)
@@ -3967,16 +3969,26 @@ sub_normalize_clash_yaml_bare_dash_items(){
 			match(line, /^[ ]*/)
 			return RLENGTH
 		}
+		function make_spaces(n,    s, i) {
+			s = ""
+			for (i = 0; i < n; i++) s = s " "
+			return s
+		}
 		BEGIN {
 			in_proxies = 0
 			pending_dash = 0
 			dash_indent = -1
 			dash_raw = ""
 			dash_prefix = ""
+			block_shift = 0
+			block_parent_indent = -1
 			changed = 0
 		}
 		{
 			raw = $0
+			if (NR == 1 && bom != "" && substr(raw, 1, length(bom)) == bom) {
+				raw = substr(raw, length(bom) + 1)
+			}
 			sub(/\r$/, "", raw)
 			tr = trim(raw)
 			ind = line_indent(raw)
@@ -3987,19 +3999,42 @@ sub_normalize_clash_yaml_bare_dash_items(){
 					next
 				}
 				if (ind > dash_indent && !(tr ~ /^-[ \t]/ || tr == "-")) {
-					print dash_prefix "- " tr
+					gap = ind - dash_indent - 1
+					if (gap < 1) {
+						block_shift = 1 - gap
+						block_parent_indent = dash_indent
+						gap = 1
+					} else {
+						block_shift = 0
+						block_parent_indent = -1
+					}
+					print dash_prefix "-" make_spaces(gap) tr
 					pending_dash = 0
 					changed = 1
 					next
 				}
 				print dash_raw
 				pending_dash = 0
+				block_shift = 0
+				block_parent_indent = -1
 			}
 
 			if (ind == 0 && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
 				in_proxies = (tr ~ /^proxies[ \t]*:/) ? 1 : 0
+				block_shift = 0
+				block_parent_indent = -1
 				print raw
 				next
+			}
+
+			if (block_shift > 0 && tr != "" && substr(tr, 1, 1) != "#") {
+				if (ind <= block_parent_indent) {
+					block_shift = 0
+					block_parent_indent = -1
+				} else {
+					print make_spaces(block_shift) raw
+					next
+				}
 			}
 
 			if (in_proxies && (tr == "-" || tr ~ /^-[ \t]+#/)) {
@@ -4007,6 +4042,8 @@ sub_normalize_clash_yaml_bare_dash_items(){
 				dash_indent = ind
 				dash_raw = raw
 				dash_prefix = substr(raw, 1, ind)
+				block_shift = 0
+				block_parent_indent = -1
 				next
 			}
 
@@ -4024,13 +4061,15 @@ sub_normalize_clash_yaml_bare_dash_items(){
 sub_extract_clash_dialer_proxy_map(){
 	local yaml_file="$1"
 	local out_tsv="$2"
+	local bom=""
 
 	[ -f "${yaml_file}" ] || return 1
 	[ -n "${out_tsv}" ] || return 1
-	grep -Eq '^[[:space:]]*proxies[[:space:]]*:' "${yaml_file}" 2>/dev/null || return 1
-	grep -Eq 'dialer-proxy[[:space:]]*:' "${yaml_file}" 2>/dev/null || return 1
+	grep -Fq 'proxies' "${yaml_file}" 2>/dev/null || return 1
+	grep -Fq 'dialer-proxy' "${yaml_file}" 2>/dev/null || return 1
+	bom="$(printf '\357\273\277')"
 
-	awk '
+	LC_ALL=C awk -v bom="${bom}" '
 		function trim(s) {
 			sub(/^[ \t\r\n]+/, "", s)
 			sub(/[ \t\r\n]+$/, "", s)
@@ -4202,6 +4241,9 @@ sub_extract_clash_dialer_proxy_map(){
 		{
 			sub(/\r$/, "", $0)
 			raw = $0
+			if (NR == 1 && bom != "" && substr(raw, 1, length(bom)) == bom) {
+				raw = substr(raw, length(bom) + 1)
+			}
 			tr = trim(strip_yaml_comment(raw))
 			if (tr == "") next
 			ind = line_indent(raw)
