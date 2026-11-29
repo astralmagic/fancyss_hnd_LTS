@@ -546,6 +546,22 @@ hot_stage_generation() {
 	printf '%s\n' "${generation}"
 }
 
+hot_has_per_rule_ipv6() {
+	if type fss_shunt_rule_ipv6_requested >/dev/null 2>&1 && fss_shunt_rule_ipv6_requested; then
+		return 0
+	fi
+	grep -Eq '"ruleTag"[[:space:]]*:[[:space:]]*"fss_.*_(domain|ip)_v6"' \
+		"${XRAY_RUNTIME_CONF:-/koolshare/ss/xray.json}" 2>/dev/null
+}
+
+hot_has_dedicated_ipv6() {
+	if type fss_shunt_needs_ipv6_inbound >/dev/null 2>&1 && fss_shunt_needs_ipv6_inbound; then
+		return 0
+	fi
+	# Removing the last custom rule still requires replacing the running inbound and DNS.
+	grep -q '"tag"[[:space:]]*:[[:space:]]*"tproxy-in-v6"' "${XRAY_RUNTIME_CONF:-/koolshare/ss/xray.json}" 2>/dev/null
+}
+
 hot_reload_apply() {
 	local generation=""
 	local prev_proxy_sig=""
@@ -553,7 +569,7 @@ hot_reload_apply() {
 
 	rm -f "${HOT_NEED_DNS_RELOAD_FILE}" >/dev/null 2>&1 || true
 	hot_require_ready || return 1
-	if type fss_shunt_needs_ipv6_inbound >/dev/null 2>&1 && fss_shunt_needs_ipv6_inbound; then
+	if hot_has_dedicated_ipv6; then
 		hot_log "当前启用了自定义IPv6出口策略（tproxy-in-v6），分流规则变更回退至安全重启以保证IPv6路由顺序。"
 		return 1
 	fi
@@ -602,6 +618,10 @@ hot_reload_apply() {
 
 hot_reload_seed() {
 	hot_require_ready || return 1
+	# Per-rule IPv6 changes always restart. Seeding would clear active outbound artifacts.
+	if hot_has_per_rule_ipv6; then
+		return 0
+	fi
 	hot_build_next_state || return 1
 	hot_seed_state || return 1
 	hot_log "已写入当前热重载基线。"
@@ -613,6 +633,13 @@ hot_reload_revert() {
 		hot_log "缺少热重载基线，无法回滚。"
 		return 1
 	}
+	if hot_has_dedicated_ipv6 || (
+		[ -f "${HOT_BASE_RULES_B64_FILE}" ] &&
+		ss_basic_shunt_rules="$(cat "${HOT_BASE_RULES_B64_FILE}")" && fss_shunt_needs_ipv6_inbound
+	); then
+		hot_log "IPv6 分流规则需完整重启，无法通过 Xray API 回滚。"
+		return 1
+	fi
 	if [ -f "${HOT_BASE_RULES_B64_FILE}" ]; then
 		ss_basic_shunt_rules="$(cat "${HOT_BASE_RULES_B64_FILE}")"
 		dbus set ss_basic_shunt_rules="${ss_basic_shunt_rules}"
@@ -751,6 +778,10 @@ hot_switch_default_node() {
 	hot_ensure_state_dir || return 1
 	rm -f "${HOT_NEED_DNS_RELOAD_FILE}" || return 1
 	hot_require_ready || return 1
+	if hot_has_per_rule_ipv6; then
+		hot_log "按规则配置了 IPv6 出站，节点切换需完整重启以保留分流和 DNS 策略。"
+		return 1
+	fi
 	if hot_node_needs_helper "${target_node_id}"; then
 		hot_log "目标节点依赖外部 helper，回退重载。"
 		return 1

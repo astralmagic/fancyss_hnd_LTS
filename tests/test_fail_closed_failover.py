@@ -176,11 +176,14 @@ ss_basic_mode=7
 ss_basic_type=4
 ss_basic_server_ip="stale.should.be.cleared"
 ss_basic_shunt_hot_reload=0
+FSS_SHUNT_DNS_READY_FILE='{tmp}/dns.ready'
+touch "$FSS_SHUNT_DNS_READY_FILE"
 
 log_event() {{ echo "$1" >> '{event_log}'; }}
 echo_date() {{ :; }}
 refresh_runtime_context() {{ :; }}
 shunt_hot_restart_eligible() {{ return 1; }}
+prepare_shunt_ipv6_ingress() {{ :; }}
 ss_pre_stop() {{ log_event ss_pre_stop; }}
 stop_status() {{ log_event stop_status; }}
 kill_process() {{ log_event kill_process; }}
@@ -213,10 +216,14 @@ add_white_black() {{ log_event add_white_black; }}
 creat_shunt_json() {{ log_event creat_shunt_json; }}
 should_bootstrap_dns_before_proxy() {{ return 0; }}
 start_xray() {{ log_event start_xray; }}
-start_dns_x() {{ log_event start_dns_x; }}
+start_dns_x() {{
+    [ ! -e "$FSS_SHUNT_DNS_READY_FILE" ] || exit 90
+    FSS_SHUNT_DNS_FILTER_ACTIVE=1
+    log_event start_dns_x
+}}
 get_proxy_server_ip() {{ log_event get_proxy_server_ip; }}
-load_iptables() {{ log_event load_iptables; }}
-auto_start() {{ :; }}
+load_iptables() {{ [ ! -e "$FSS_SHUNT_DNS_READY_FILE" ] && log_event load_iptables; }}
+auto_start() {{ [ -f "$FSS_SHUNT_DNS_READY_FILE" ]; }}
 write_cron_job() {{ :; }}
 set_ss_reboot_job() {{ :; }}
 write_numbers() {{ :; }}
@@ -1418,8 +1425,11 @@ failover_switch switch_backup 24 34
 
     def test_cross_protocol_and_missing_firewall_baseline_force_full_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result = run_bash(functions(SSCONFIG_PATH, "firewall_profile", "firewall_profile_matches") + f"""
+            result = run_bash(functions(SSCONFIG_PATH, "firewall_profile", "firewall_profile_matches",
+                                        "ipv6_rule_policy_requires_restart") + f"""
 FIREWALL_PROFILE='{tmp}/firewall'
+XRAY_RUNTIME_CONF='{tmp}/xray.json'
+pidof() {{ return 1; }}
 iptables() {{ [ "$2" = nat ]; }}
 ss_basic_mode=2
 ss_basic_type=4

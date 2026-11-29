@@ -199,6 +199,9 @@ jobs:
       - name: Exercise HND Xray and SmartDNS binaries
         run: bash tests/test_core_runtime.sh "$(sh tool/xapi-tool/scripts/ensure_local_upx.sh)"
 
+      - name: Test shunt DNS IPv6 filtering
+        run: GO111MODULE=off GOTOOLCHAIN=local "$(sh scripts/ensure_local_go.sh)" test ./tool/fss-dns-filter
+
       - name: Build HND packages
         run: bash build.sh
 
@@ -291,6 +294,11 @@ jobs:
               package="packages/fancyss_${platform}_${package_type}.tar.gz"
               tar -xOf "$package" shadowsocks/bin/xray | cmp - "binaries/xray/${xray_version}/xray_${core_arch}"
               tar -xOf "$package" shadowsocks/bin/smartdns | cmp - "binaries/smartdns/${smartdns_version}/smartdns_${core_arch}"
+              dns_filter_arch='ELF 32-bit.*ARM'
+              if [ "$platform" = "hnd_v8" ]; then
+                dns_filter_arch='ELF 64-bit.*ARM aarch64'
+              fi
+              tar -xOf "$package" shadowsocks/bin/fss-dns-filter | file - | grep -E "$dns_filter_arch"
               tar -xOf "$package" shadowsocks/bin/geotool | cmp - "binaries/geotool/geotool-v${geotool_version}-linux-${zig_arch}"
               tar -xOf "$package" shadowsocks/bin/xapi-tool | cmp - "binaries/xapi-tool/xapi-tool-v${xapi_tool_version}-linux-${zig_arch}"
               tar -xOf "$package" shadowsocks/bin/sub-tool | cmp - "binaries/sub-tool/sub-tool-v${sub_tool_version}-linux-${zig_arch}"
