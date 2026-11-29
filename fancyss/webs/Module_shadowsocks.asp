@@ -2151,6 +2151,17 @@ function normalize_shunt_rule(rule, idx) {
 		obj.target_node_id = resolve_node_id(obj.target_node_id || "", true);
 	}
 	obj.target_node_identity = String(obj.target_node_identity || "");
+	obj.ipv6_mode = ["node", "reject"].indexOf(obj.ipv6_mode) >= 0 ? obj.ipv6_mode : "inherit";
+	obj.ipv6_node_id = "";
+	obj.ipv6_node_identity = "";
+	if (obj.ipv6_mode == "node") {
+		var storedId = String(rule.ipv6_node_id || "");
+		obj.ipv6_node_identity = String(rule.ipv6_node_identity || "");
+		obj.ipv6_node_id = resolve_node_id(storedId, true);
+		if (obj.ipv6_node_identity && (!obj.ipv6_node_id || get_node_identity(obj.ipv6_node_id) != obj.ipv6_node_identity)) {
+			obj.ipv6_node_id = resolve_node_id_by_identity(obj.ipv6_node_identity, true);
+		}
+	}
 	obj.remark = String(obj.remark || "");
 	return obj;
 }
@@ -2237,7 +2248,7 @@ function collect_node_reference_delete_impact(nodeId) {
 		if (String(rule.enabled || "1") == "0") {
 			continue;
 		}
-		if (String(rule.target_node_id || "") == nodeId) {
+		if (String(rule.target_node_id || "") == nodeId || rule.ipv6_node_id == nodeId) {
 			impact.shuntRuleCount += 1;
 		}
 	}
@@ -2776,6 +2787,16 @@ function open_shunt_custom_presets_manager() {
 	html += '</div>';
 	html += '</div>';
 	html += '<div class="shunt-editor-row"><div class="shunt-editor-label">占用预估</div><div class="shunt-editor-control"><div id="shunt_custom_usage" class="shunt-editor-hint">loading...</div></div></div>';
+	html += '<div class="shunt-editor-row"><div class="shunt-editor-label">IPv6 出站</div><div class="shunt-editor-control">';
+	html += '<select id="shunt_rule_ipv6_mode" class="input_option">';
+	html += '<option value="inherit"' + (editing.ipv6_mode == "inherit" ? " selected" : "") + '>继承全局</option>';
+	html += '<option value="node"' + (editing.ipv6_mode == "node" ? " selected" : "") + '>指定节点</option>';
+	html += '<option value="reject"' + (editing.ipv6_mode == "reject" ? " selected" : "") + '>拒绝 IPv6</option></select>';
+	html += '<div class="shunt-editor-hint">启用 IPv6 透明代理后生效。拒绝 IPv6 时会过滤命中域名的 AAAA 记录，保留 A 记录。</div></div></div>';
+	html += '<div id="shunt_rule_ipv6_node_row" class="shunt-editor-row"' + (editing.ipv6_mode == "node" ? "" : ' style="display:none;"') + '>';
+	html += '<div class="shunt-editor-label">IPv6 节点</div><div class="shunt-editor-control">';
+	html += render_shunt_target_select(editing.ipv6_node_id, true, "shunt_rule_ipv6_node");
+	html += '</div></div>';
 	html += '<div class="shunt-editor-actions-tip">保存后会立即出现在“规则合集”下拉中；点击页面底部“提交”并重启插件后，规则集及引用它的节点分流规则才会正式生效。</div>';
 	html += '</div>';
 	if (shuntCustomPresetLayerIndex !== null && typeof layer != "undefined" && layer.close) {
@@ -2828,16 +2849,20 @@ function check_shunt_rule_limits(rules) {
 	}
 	for (var i = 0; i < rules.length; i++) {
 		var rule = normalize_shunt_rule(rules[i], i + 1);
-		if (rule.enabled != "1" || !rule.target_node_id || is_shunt_direct_target(rule.target_node_id) || is_shunt_reject_target(rule.target_node_id)) {
+		if (rule.enabled != "1") {
 			continue;
 		}
-		if (!activeTargets[rule.target_node_id]) {
-			activeTargets[rule.target_node_id] = 1;
-			activeTargetCount++;
+		var targets = [rule.target_node_id, rule.ipv6_node_id];
+		for (var j = 0; j < targets.length; j++) {
+			var target = targets[j];
+			if (target && !is_shunt_direct_target(target) && !is_shunt_reject_target(target) && !activeTargets[target]) {
+				activeTargets[target] = 1;
+				activeTargetCount++;
+			}
 		}
 	}
 	if (activeTargetCount > SHUNT_MAX_TARGETS) {
-		alert("节点分流一期最多支持 " + SHUNT_MAX_TARGETS + " 个启用中的目标节点。");
+		alert("节点分流一期最多支持 " + SHUNT_MAX_TARGETS + " 个启用中的目标节点（IPv4 和 IPv6 合计）。");
 		return false;
 	}
 	return true;
@@ -3595,6 +3620,11 @@ function render_shunt_rule_card(rule, idx) {
 	if (!isSpecialTarget) {
 		html += render_shunt_usage_chip(rule.target_node_id, "shunt_usage_rule_" + rule.id);
 	}
+	if (rule.ipv6_mode == "node") {
+		html += render_shunt_metric_chip("IPv6", rule.ipv6_node_id ? get_shunt_target_node_label(rule.ipv6_node_id) : "节点不可用，拦截");
+	} else if (rule.ipv6_mode == "reject") {
+		html += render_shunt_metric_chip("IPv6", "拒绝");
+	}
 	html += '</div>';
 	if (is_shunt_reject_target(rule.target_node_id)) {
 		html += '<div class="shunt-inline-warning">命中该规则后，流量会被立即拒绝。</div>';
@@ -3672,6 +3702,9 @@ function render_shunt_rule_list() {
 		var activeRule = normalize_shunt_rule(shuntRulesState[i], i + 1);
 		if (activeRule.enabled == "1" && activeRule.target_node_id && !is_shunt_direct_target(activeRule.target_node_id) && !is_shunt_reject_target(activeRule.target_node_id)) {
 			uniqueTargets[activeRule.target_node_id] = 1;
+		}
+		if (activeRule.enabled == "1" && activeRule.ipv6_node_id) {
+			uniqueTargets[activeRule.ipv6_node_id] = 1;
 		}
 	}
 	var runtimeTargetId = currentId || fallbackId;
@@ -3872,6 +3905,17 @@ function save_shunt_rule_editor_state(editing, originalRulesState, layerIndex) {
 		}
 		nextRule.target_node_identity = get_node_identity(nextRule.target_node_id);
 	}
+	nextRule.ipv6_mode = $("#shunt_rule_ipv6_mode").val() || "inherit";
+	nextRule.ipv6_node_id = "";
+	nextRule.ipv6_node_identity = "";
+	if (nextRule.ipv6_mode == "node") {
+		nextRule.ipv6_node_id = resolve_node_id($("#shunt_rule_ipv6_node").val() || "", true);
+		if (!nextRule.ipv6_node_id || !is_shunt_supported_node(nextRule.ipv6_node_id)) {
+			alert("请选择一个可用于 xray 分流的 IPv6 出站节点。");
+			return false;
+		}
+		nextRule.ipv6_node_identity = get_node_identity(nextRule.ipv6_node_id);
+	}
 	if (!shuntPresetMap[selectedSource]) {
 		alert("请选择一个规则合集。");
 		return false;
@@ -3956,7 +4000,7 @@ function open_shunt_rule_editor(ruleId, overrides) {
 	html += '</div>';
 	html += '</div>';
 	html += '<div class="shunt-editor-row">';
-	html += '<div class="shunt-editor-label">处理动作</div>';
+	html += '<div class="shunt-editor-label">IPv4 出站</div>';
 	html += '<div class="shunt-editor-control">';
 	html += render_shunt_action_selector(actionValue, "shunt_rule_action");
 	html += '<div class="shunt-editor-hint">节点表示切换到代理节点出站；直连表示命中后直接放行；屏蔽表示命中后直接拒绝。</div>';
@@ -3989,6 +4033,9 @@ function open_shunt_rule_editor(ruleId, overrides) {
 			position_shunt_rule_editor_layer(index);
 			toggle_shunt_editor_source_fields(sourceValue);
 			$("#shunt_rule_source,#shunt_rule_target").off(".shuntEditor").on("change.shuntEditor", refresh_shunt_rule_editor_preview);
+			$("#shunt_rule_ipv6_mode").on("change.shuntEditor", function() {
+				$("#shunt_rule_ipv6_node_row").toggle(this.value == "node");
+			});
 			set_shunt_editor_action(actionValue, false);
 			layero.find(".layui-layer-btn0").attr("id", "shunt_rule_save").off("click").on("click", function(e) {
 				e.preventDefault();

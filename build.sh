@@ -374,6 +374,23 @@ verify_zig_tool_binaries(){
 	return ${missing}
 }
 
+build_shunt_dns_filter() {
+	local platform="$1"
+	local go_arch="" go_arm=""
+	case "${platform}" in
+	hnd_v8|mtk|ipq64) go_arch=arm64 ;;
+	arm) go_arch=arm; go_arm=5 ;;
+	hnd|qca|ipq32) go_arch=arm; go_arm=7 ;;
+	*) return 1 ;;
+	esac
+	if [ -z "${FSS_DNS_FILTER_GO:-}" ]; then
+		FSS_DNS_FILTER_GO="$("${CURR_PATH}/scripts/ensure_local_go.sh")" || return 1
+	fi
+	CGO_ENABLED=0 GOOS=linux GOARCH="${go_arch}" GOARM="${go_arm}" GOTOOLCHAIN=local \
+		"${FSS_DNS_FILTER_GO}" build -trimpath -ldflags '-s -w' \
+		-o "${CURR_PATH}/shadowsocks/bin/fss-dns-filter" "${CURR_PATH}/tool/fss-dns-filter/main.go"
+}
+
 gen_folder(){
 	local platform=$1
 	local pkgtype=$2
@@ -470,6 +487,11 @@ gen_folder(){
 		echo ipq64 > ./shadowsocks/.valid
 	fi
 	
+	build_shunt_dns_filter "${platform}" || {
+		echo "Failed to build the shunt DNS filter for ${platform}" >&2
+		exit 1
+	}
+
 	# remove some binary because it's not default provide by install packages
 	# find ./shadowsocks/bin -name "tuic-client" | xargs rm -rf
 	# find ./shadowsocks/bin -name "naive" | xargs rm -rf

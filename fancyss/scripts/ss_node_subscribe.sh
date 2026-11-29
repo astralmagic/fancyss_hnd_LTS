@@ -3908,6 +3908,21 @@ sub_apply_shunt_reference_rewrite(){
 			[ "${target_changed}" = "1" ] && changed_rules=$((changed_rules + 1))
 			[ "${identity_changed}" = "1" ] && synced_identities=$((synced_identities + 1))
 		fi
+		if [ "$(printf '%s' "${new_line}" | jq -r '.ipv6_mode // empty')" = "node" ]; then
+			ipv6_target="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_id // empty')"
+			ipv6_identity="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_identity // empty')"
+			mapped_target="$(sub_resolve_reference_new_id "${ipv6_target}" "${ipv6_identity}" strict 2>/dev/null)"
+			if [ -n "${mapped_target}" ]; then
+				mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)"
+				[ -n "${mapped_identity}" ] || mapped_identity="${ipv6_identity}"
+			else
+				mapped_identity="${ipv6_identity}"
+			fi
+			if [ "${mapped_target}|${mapped_identity}" != "${ipv6_target}|${ipv6_identity}" ]; then
+				new_line="$(printf '%s' "${new_line}" | jq -c --arg target "${mapped_target}" --arg identity "${mapped_identity}" 					'.ipv6_node_id = $target | .ipv6_node_identity = $identity')" || return 1
+				changed_rules=$((changed_rules + 1))
+			fi
+		fi
 		printf '%s\n' "${new_line}" >> "${updated_rules_file}"
 	done < "${rules_file}"
 	new_json="$(jq -s -c '.' "${updated_rules_file}" 2>/dev/null)"
