@@ -386,7 +386,7 @@ fss_shunt_prepare_outbound_cache 1
                 "hot_runtime_target_tag",
                 "hot_target_loaded",
                 "hot_append_outbound_to_runtime_conf",
-                "hot_ensure_targets_loaded",
+                "hot_collect_missing_chain_nodes", "hot_ensure_targets_loaded",
             ])
             script = f"""
 {harness}
@@ -1224,6 +1224,69 @@ sub_after_nodes_written "$DIR/rows"
 fss_chain_resolve_node_hops 1 | paste -sd, -
 """)
                 self.assertEqual(result.splitlines()[-1], "1,2")
+
+    def test_failover_stage_rechecks_loaded_backup_after_binding_changes(self):
+        nodes = {"2": {"type": "4", "name": "Backup"},
+                 "3": {"type": "5", "name": "Relay"}, "4": {"type": "5", "name": "Front"}}
+        config = {"outbounds": [{"tag": f"proxy{node_id}", "protocol": "trojan"} for node_id in nodes]}
+        (self.work / "live.json").write_text(json.dumps(config))
+        functions = ["hot_switch_default_node", "hot_collect_missing_chain_nodes",
+                     "hot_ensure_single_target_loaded", "hot_ensure_targets_loaded", "hot_ensure_state_dir",
+                     "hot_node_needs_helper", "hot_has_per_rule_ipv6"]
+        self.run_shell(nodes, [(HOT_RELOAD_PATH, functions),
+                               (SHUNT_PATH, ["fss_shunt_target_is_direct", "fss_shunt_target_is_reject"])], """
+HOT_STATE_DIR="$DIR"
+HOT_NEED_DNS_RELOAD_FILE="$DIR/dns-flag"
+XRAY_RUNTIME_CONF="$DIR/live.json"
+hot_require_ready() { :; }
+hot_log() { :; }
+hot_replace_default_routes() { echo "$1" >> "$DIR/route-calls"; }
+bind_node() {
+    row="$(fss_v2_get_node_json_by_id "$1" | jq -c --arg next "$2" '._dialer_proxy = $next')"
+    dbus set "fss_node_$1=$(fss_b64_encode "$row")"
+}
+set_loaded_dialer() {
+    jq --arg tag "proxy$1" --arg next "proxy$2" \
+        '(.outbounds[] | select(.tag == $tag)).streamSettings.sockopt.dialerProxy = $next' \
+        "$XRAY_RUNTIME_CONF" > "$DIR/rebuilt"
+    mv "$DIR/rebuilt" "$XRAY_RUNTIME_CONF"
+}
+expect_switch() {
+    : > "$DIR/route-calls"
+    hot_switch_default_node 2 stage || exit 1
+    test "$(cat "$DIR/route-calls")" = proxy2 || exit 1
+}
+expect_rebuild() {
+    : > "$DIR/route-calls"
+    cp "$XRAY_RUNTIME_CONF" "$DIR/before"
+    if hot_switch_default_node 2 stage; then exit 1; fi
+    test ! -s "$DIR/route-calls" && cmp -s "$DIR/before" "$XRAY_RUNTIME_CONF" || exit 1
+}
+expect_switch
+bind_node 2 3
+expect_rebuild
+# A rule refresh targeting the same preloaded node must also decline reuse.
+HOT_NEXT_FILE="$DIR/next"
+echo 'rule1|2|||||' > "$HOT_NEXT_FILE"
+if hot_ensure_targets_loaded; then exit 1; fi
+set_loaded_dialer 2 3
+expect_switch
+# Matching the reference alone is insufficient when the actual relay is absent.
+cp "$XRAY_RUNTIME_CONF" "$DIR/complete"
+jq 'del(.outbounds[] | select(.tag == "proxy3"))' "$DIR/complete" > "$XRAY_RUNTIME_CONF"
+expect_rebuild
+mv "$DIR/complete" "$XRAY_RUNTIME_CONF"
+bind_node 3 4
+expect_rebuild
+set_loaded_dialer 3 4
+expect_switch
+bind_node 2 4
+expect_rebuild
+bind_node 2 ""
+expect_rebuild
+bind_node 2 99
+expect_rebuild
+""")
 
     def test_upgrade_invalidates_legacy_schema2_parsed_subscription_cache(self):
         cache_dir = self.work / "parsed_cache"

@@ -199,6 +199,34 @@ hot_append_outbound_to_runtime_conf() {
 	return 0
 }
 
+# Print missing nodes in dialer-first order. A stale loaded outbound must be
+# rebuilt before a rule or failover route can start using it.
+hot_collect_missing_chain_nodes() {
+	local target_id="$1" hops="" reversed="" hop_id="" dialer_tag="" state=""
+	hops="$(fss_chain_resolve_node_hops "${target_id}")" || return 1
+	reversed="$(printf '%s\n' "${hops}" | awk 'NF {ids[++n]=$0} END {for (i=n; i>0; i--) print ids[i]}')" || return 1
+	[ -n "${reversed}" ] || return 1
+	while IFS= read -r hop_id; do
+		state="$(run jq -er --arg tag "proxy${hop_id}" --arg dialer "${dialer_tag}" '
+			.outbounds | arrays | map(select(.tag == $tag))
+			| if length == 0 then "missing"
+			  elif length == 1 and (.[0].streamSettings.sockopt.dialerProxy // "") == $dialer
+			       and (.[0].proxySettings.tag // "") == "" then "loaded"
+			  else error("outbound binding mismatch") end
+		' "${XRAY_RUNTIME_CONF}" 2>/dev/null)" || return 1
+		if [ "${state}" = "missing" ]; then
+			printf '%s\n' "${hop_id}"
+		elif [ "${state}" != "loaded" ] || fss_node_has_custom_multi_outbounds "${hop_id}"; then
+			# Internal outbound links require rebuilding the custom JSON graph.
+			return 1
+		fi
+		dialer_tag="proxy${hop_id}"
+	done <<-EOF
+${reversed}
+EOF
+	return 0
+}
+
 hot_ensure_targets_loaded() {
 	local line tag target_id domain_files ip_files domain_rules ip_rules place
 	local missing_ids_file="${HOT_STATE_DIR}/missing_ids.$$"
@@ -208,9 +236,6 @@ hot_ensure_targets_loaded() {
 	local node_id=""
 	local outbound_file=""
 	local extra_file=""
-	local hops=""
-	local rev_hops=""
-	local hop_id=""
 	local extra_idx=0
 	local extra_item=""
 	local extra_tmp=""
@@ -229,27 +254,11 @@ hot_ensure_targets_loaded() {
 			fi
 			continue
 		fi
-		if type fss_chain_resolve_node_hops >/dev/null 2>&1; then
-			if ! hops="$(fss_chain_resolve_node_hops "${target_id}" 2>/dev/null)"; then
-				hot_log "❌节点 ${target_id} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
-				rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
-				return 1
-			fi
-		else
-			hops="${target_id}"
+		if ! hot_collect_missing_chain_nodes "${target_id}" >> "${missing_ids_file}"; then
+			hot_log "分流节点 ${target_id} 的前置链路无法确认，回退重建出站。"
+			rm -f "${missing_ids_file}"
+			return 1
 		fi
-		# Emit dependencies from outermost dialer hop to target node
-		rev_hops="$(printf '%s\n' "${hops}" | awk '{lines[NR]=$0} END {for (i=NR; i>=1; i--) if (lines[i] != "") print lines[i]}')"
-		while IFS= read -r hop_id
-		do
-			[ -n "${hop_id}" ] || continue
-			if hot_target_loaded "${hop_id}"; then
-				continue
-			fi
-			printf '%s\n' "${hop_id}" >> "${missing_ids_file}"
-		done <<-EOF
-${rev_hops}
-EOF
 	done < "${HOT_NEXT_FILE}"
 
 	if [ ! -s "${missing_ids_file}" ]; then
@@ -741,15 +750,18 @@ hot_reload_revert() {
 hot_ensure_single_target_loaded() {
 	local target_id="$1"
 	local missing_ids_file="${HOT_STATE_DIR}/single_missing.$$"
-	local outbound_file=""
+	local outbound_file="" missing_ids=""
 
 	[ -n "${target_id}" ] || return 1
-	if hot_target_loaded "${target_id}"; then
-		return 0
-	fi
-	if fss_shunt_target_is_direct "${target_id}" || fss_shunt_target_is_reject "${target_id}"; then
+	missing_ids="$(hot_collect_missing_chain_nodes "${target_id}")" || {
+		hot_log "备用节点 ${target_id} 的前置链路无法确认，回退重建出站。"
 		return 1
-	fi
+	}
+	[ -n "${missing_ids}" ] || return 0
+	# This path injects one outbound. Rebuild if dialers or custom extras
+	# must be installed with it.
+	[ "${missing_ids}" = "${target_id}" ] || return 1
+	fss_node_has_custom_multi_outbounds "${target_id}" && return 1
 	hot_ensure_state_dir || return 1
 	printf '%s\n' "${target_id}" > "${missing_ids_file}" || return 1
 	if ! fss_shunt_try_prepare_webtest_outbounds "${missing_ids_file}"; then

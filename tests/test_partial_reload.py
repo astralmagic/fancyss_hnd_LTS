@@ -492,6 +492,7 @@ dns_udp_relay_targets_match_runtime
                 "hot_remove_outbound",
                 "hot_add_outbound_from_file",
                 "hot_append_outbound_to_runtime_conf",
+                "hot_collect_missing_chain_nodes",
                 "hot_ensure_targets_loaded",
             ]
         )
@@ -543,6 +544,7 @@ fss_shunt_target_is_reject() {{ [ "$1" = "reject" ]; }}
 fss_shunt_try_prepare_webtest_outbounds() {{ return 0; }}
 ipset() {{ printf 'IPSET:%s\\n' "$*" >> "{log_file}"; return 0; }}
 {fns}
+fss_chain_resolve_node_hops() {{ echo "$1"; }}
 hot_ensure_targets_loaded
 """
             proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
@@ -565,6 +567,7 @@ hot_ensure_targets_loaded
                 "hot_target_loaded",
                 "hot_node_needs_helper",
                 "hot_remove_outbound",
+                "hot_collect_missing_chain_nodes",
                 "hot_ensure_targets_loaded",
             ]
         )
@@ -590,15 +593,18 @@ FSS_SHUNT_RUNTIME_OUTBOUND_DIR="{out_dir}"
 FSS_SHUNT_RUNTIME_ARTIFACT_DIR="{tmp_path}/art"
 FSS_WEBTEST_CACHE_DIR="{tmp_path}/wt"
 FSS_WEBTEST_CACHE_NODE_DIR="{tmp_path}/wt/nodes"
-echo_date() {{ :; }}
+echo_date() {{ echo "$*"; }}
+run() {{ "$@"; }}
 fss_shunt_target_is_direct() {{ return 1; }}
 fss_shunt_target_is_reject() {{ return 1; }}
 fss_shunt_try_prepare_webtest_outbounds() {{ return 0; }}
 {fns}
+fss_chain_resolve_node_hops() {{ echo "$1"; }}
 hot_ensure_targets_loaded
 """
             proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("依赖外部辅助进程", proc.stdout)
 
     def test_shunt_hot_need_dns_flag_triggers_dns_scope_in_ss_config(self):
         fn = extract_shell_function(SS_CONFIG_PATH, "reload_fancyss_scopes")
