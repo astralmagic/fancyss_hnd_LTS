@@ -23,6 +23,7 @@ FSS_SHUNT_RUNTIME_DIR="/tmp/fancyss_shunt"
 FSS_SHUNT_RUNTIME_RULE_DIR="${FSS_SHUNT_RUNTIME_DIR}/rules"
 FSS_SHUNT_RUNTIME_ACTIVE_FILE="${FSS_SHUNT_RUNTIME_DIR}/active_rules.tsv"
 FSS_SHUNT_RUNTIME_TARGET_FILE="${FSS_SHUNT_RUNTIME_DIR}/target_nodes.txt"
+FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE="${FSS_SHUNT_RUNTIME_DIR}/chain_deps.txt"
 FSS_SHUNT_RUNTIME_META_FILE="${FSS_SHUNT_RUNTIME_DIR}/runtime.meta"
 FSS_SHUNT_PROXY_META_FILE="${FSS_SHUNT_RUNTIME_DIR}/proxy.meta"
 FSS_SHUNT_RUNTIME_OUTBOUND_DIR="${FSS_SHUNT_RUNTIME_DIR}/outbounds"
@@ -1590,6 +1591,22 @@ fss_shunt_emit_webrtc_route_rule() {
 	fi
 }
 
+fss_shunt_emit_extra_outbounds_file() {
+	local extra_file="$1"
+	local jq_bin=""
+	local line=""
+
+	[ -s "${extra_file}" ] || return 0
+	jq_bin="$(fss_pick_jq_bin 2>/dev/null)" || jq_bin="jq"
+	while IFS= read -r line
+	do
+		[ -n "${line}" ] || continue
+		printf ',\n%s' "${line}"
+	done <<-EOF
+$("${jq_bin}" -c '.[]?' "${extra_file}" 2>/dev/null)
+EOF
+}
+
 fss_shunt_emit_outbounds_json() {
 	local current_id="$1"
 	local node_id=""
@@ -1597,49 +1614,98 @@ fss_shunt_emit_outbounds_json() {
 	local webrtc_target=""
 	local ipv6_target=""
 	local runtime_out=""
+	local runtime_extra=""
+	local emitted=" "
 
 	runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${current_id}_outbounds.json"
+	runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${current_id}_extra_outbounds.json"
 	[ -s "${runtime_out}" ] || return 1
 	cat "${runtime_out}"
+	fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
+	emitted="${emitted}${current_id} "
+
 	default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)"
-	if [ -n "${default_target}" ] && ! fss_shunt_target_is_special "${default_target}" && [ "${default_target}" != "${current_id}" ]; then
-		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${default_target}_outbounds.json"
-		if [ -s "${runtime_out}" ]; then
-			printf ',\n'
-			cat "${runtime_out}"
-		fi
+	if [ -n "${default_target}" ] && ! fss_shunt_target_is_special "${default_target}"; then
+		case "${emitted}" in
+		*" ${default_target} "*) ;;
+		*)
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${default_target}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${default_target}_extra_outbounds.json"
+			if [ -s "${runtime_out}" ]; then
+				printf ',\n'
+				cat "${runtime_out}"
+				fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
+				emitted="${emitted}${default_target} "
+			fi
+			;;
+		esac
 	fi
 	webrtc_target="$(fss_shunt_get_webrtc_proxy_target 2>/dev/null)"
-	if [ -n "${webrtc_target}" ] && [ "${webrtc_target}" != "${current_id}" ] && [ "${webrtc_target}" != "${default_target}" ]; then
-		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${webrtc_target}_outbounds.json"
-		if [ -s "${runtime_out}" ]; then
-			printf ',\n'
-			cat "${runtime_out}"
-		fi
+	if [ -n "${webrtc_target}" ]; then
+		case "${emitted}" in
+		*" ${webrtc_target} "*) ;;
+		*)
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${webrtc_target}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${webrtc_target}_extra_outbounds.json"
+			if [ -s "${runtime_out}" ]; then
+				printf ',\n'
+				cat "${runtime_out}"
+				fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
+				emitted="${emitted}${webrtc_target} "
+			fi
+			;;
+		esac
 	fi
 	if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
 		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
 	fi
-	if [ -n "${ipv6_target}" ] && [ "${ipv6_target}" != "${current_id}" ] && [ "${ipv6_target}" != "${default_target}" ] && [ "${ipv6_target}" != "${webrtc_target}" ]; then
-		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_outbounds.json"
-		if [ -s "${runtime_out}" ]; then
-			printf ',\n'
-			cat "${runtime_out}"
-		fi
+	if [ -n "${ipv6_target}" ]; then
+		case "${emitted}" in
+		*" ${ipv6_target} "*) ;;
+		*)
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_extra_outbounds.json"
+			if [ -s "${runtime_out}" ]; then
+				printf ',\n'
+				cat "${runtime_out}"
+				fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
+				emitted="${emitted}${ipv6_target} "
+			fi
+			;;
+		esac
 	fi
 	if [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
 		while IFS= read -r node_id
 		do
 			[ -n "${node_id}" ] || continue
-			[ "${node_id}" = "${current_id}" ] && continue
-			[ "${node_id}" = "${default_target}" ] && continue
-			[ "${node_id}" = "${webrtc_target}" ] && continue
-			[ "${node_id}" = "${ipv6_target}" ] && continue
+			case "${emitted}" in
+			*" ${node_id} "*) continue ;;
+			esac
 			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
 			[ -s "${runtime_out}" ] || continue
 			printf ',\n'
 			cat "${runtime_out}"
+			fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
+			emitted="${emitted}${node_id} "
 		done < "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
+	fi
+	local chain_dep_file="${FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE:-${FSS_SHUNT_RUNTIME_DIR}/chain_deps.txt}"
+	if [ -f "${chain_dep_file}" ]; then
+		while IFS= read -r node_id
+		do
+			[ -n "${node_id}" ] || continue
+			case "${emitted}" in
+			*" ${node_id} "*) continue ;;
+			esac
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
+			[ -s "${runtime_out}" ] || continue
+			printf ',\n'
+			cat "${runtime_out}"
+			fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
+			emitted="${emitted}${node_id} "
+		done < "${chain_dep_file}"
 	fi
 	printf ',\n        {"tag":"direct","protocol":"freedom","settings":{}}'
 	printf ',\n        {"tag":"reject","protocol":"blackhole","settings":{}}'
@@ -2130,11 +2196,85 @@ fss_shunt_try_prepare_node_tool_runtime_artifacts() {
 	return 0
 }
 
+fss_shunt_postprocess_chain_outbounds() {
+	local ids_file="$1"
+	local node_id=""
+	local runtime_out=""
+	local runtime_extra=""
+	local cache_extra=""
+	local hops=""
+	local first_hop=""
+	local dp_tag=""
+	local node_type=""
+	local raw_json=""
+	local raw_json_file=""
+	local tmp_copy=""
+
+	[ -f "${ids_file}" ] || return 1
+	type fss_node_needs_chain_processing >/dev/null 2>&1 || return 0
+	while IFS= read -r node_id
+	do
+		[ -n "${node_id}" ] || continue
+		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
+		runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
+		cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
+		rm -f "${runtime_extra}" >/dev/null 2>&1
+		if ! fss_node_needs_chain_processing "${node_id}"; then
+			if [ -s "${cache_extra}" ]; then
+				ln -sf "${cache_extra}" "${runtime_extra}" >/dev/null 2>&1 || cp -f "${cache_extra}" "${runtime_extra}" >/dev/null 2>&1
+			fi
+			continue
+		fi
+
+		dp_tag=""
+		fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 1
+		if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+			if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
+				fss_shunt_log "❌节点 #${node_id} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
+				return 1
+			fi
+			first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
+			[ -n "${first_hop}" ] && dp_tag="proxy${first_hop}"
+		fi
+
+		if fss_node_has_custom_multi_outbounds "${node_id}"; then
+			node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || return 1
+			if [ "${node_type}" = "3" ]; then
+				raw_json="$(fss_get_node_field_plain "${node_id}" "v2ray_json" 2>/dev/null)" || return 1
+			else
+				raw_json="$(fss_get_node_field_plain "${node_id}" "xray_json" 2>/dev/null)" || return 1
+			fi
+			raw_json_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/.raw_chain_${node_id}.$$.json"
+			printf '%s' "${raw_json}" > "${raw_json_file}" || return 1
+			# Unlink symlink before writing so cached artifacts are never mutated
+			rm -f "${runtime_out}" "${runtime_extra}" >/dev/null 2>&1
+			if ! fss_xray_json_extract_namespaced_outbounds "${raw_json_file}" "proxy${node_id}" "${runtime_out}" "${runtime_extra}" "${dp_tag}" ""; then
+				rm -f "${raw_json_file}" >/dev/null 2>&1
+				fss_shunt_log "❌节点 #${node_id} 自定义多出站 JSON 提取失败。"
+				return 1
+			fi
+			rm -f "${raw_json_file}" >/dev/null 2>&1
+		elif [ -n "${dp_tag}" ]; then
+			[ -s "${runtime_out}" ] || return 1
+			tmp_copy="${runtime_out}.copy.$$"
+			cp -f "${runtime_out}" "${tmp_copy}" || return 1
+			rm -f "${runtime_out}" >/dev/null 2>&1
+			mv -f "${tmp_copy}" "${runtime_out}" || return 1
+			if ! fss_xray_inject_dialer_proxy_to_outbound_file "${runtime_out}" "${dp_tag}"; then
+				fss_shunt_log "❌节点 #${node_id} 注入前置代理 ${dp_tag} 失败。"
+				return 1
+			fi
+		fi
+	done < "${ids_file}"
+	return 0
+}
+
 fss_shunt_try_prepare_webtest_outbounds() {
 	local ids_file="$1"
 
 	[ -f "${ids_file}" ] || return 1
 	if fss_shunt_try_prepare_node_tool_runtime_artifacts "${ids_file}"; then
+		fss_shunt_postprocess_chain_outbounds "${ids_file}" || return 1
 		return 0
 	fi
 	fss_refresh_node_json_cache >/dev/null 2>&1 || return 1
@@ -2143,6 +2283,7 @@ fss_shunt_try_prepare_webtest_outbounds() {
 		sh "${FSS_SHUNT_WEBTEST_HELPER}" ensure_cache_ids_file "${ids_file}" >/dev/null 2>&1 || return 1
 	fi
 	fss_shunt_link_webtest_cache_outbounds "${ids_file}" || return 1
+	fss_shunt_postprocess_chain_outbounds "${ids_file}" || return 1
 }
 
 fss_shunt_prune_runtime_targets_by_cache() {
@@ -2199,15 +2340,74 @@ fss_shunt_prepare_outbound_cache() {
 		done < "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
 	fi
 	sort -u "${ids_file}" -o "${ids_file}" 2>/dev/null || true
-	if [ -n "${ipv6_target}" ] && ! grep -Fxq "${ipv6_target}" "${ids_file}"; then
-		local with_ipv6="${ids_file}.ipv6"
-		cp -f "${ids_file}" "${with_ipv6}" && echo "${ipv6_target}" >> "${with_ipv6}" || return 1
-		if fss_shunt_try_prepare_webtest_outbounds "${with_ipv6}"; then
-			mv -f "${with_ipv6}" "${ids_file}" || return 1
+
+	# Expand chained dialerProxy dependencies for all active shunt targets (Fail-Closed)
+	local chain_dep_file="${FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE:-${FSS_SHUNT_RUNTIME_DIR}/chain_deps.txt}"
+	: > "${chain_dep_file}" || return 1
+	if type fss_chain_resolve_node_hops >/dev/null 2>&1; then
+		local base_ids_file="${ids_file}.base.$$"
+		local hops=""
+		local hop_id=""
+		cp -f "${ids_file}" "${base_ids_file}" || return 1
+		while IFS= read -r node_id
+		do
+			[ -n "${node_id}" ] || continue
+			if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
+				rm -f "${base_ids_file}" >/dev/null 2>&1
+				fss_shunt_log "❌分流节点 #${node_id} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
+				return 1
+			fi
+			while IFS= read -r hop_id
+			do
+				[ -n "${hop_id}" ] || continue
+				[ "${hop_id}" = "${node_id}" ] && continue
+				echo "${hop_id}" >> "${chain_dep_file}"
+				echo "${hop_id}" >> "${ids_file}"
+			done <<-EOF
+${hops}
+EOF
+		done < "${base_ids_file}"
+		rm -f "${base_ids_file}" >/dev/null 2>&1
+		sort -u "${chain_dep_file}" -o "${chain_dep_file}" 2>/dev/null || true
+		sort -u "${ids_file}" -o "${ids_file}" 2>/dev/null || true
+	fi
+
+	if [ -n "${ipv6_target}" ]; then
+		local ipv6_hops=""
+		local ipv6_hop_id=""
+		local ipv6_chain_ok="1"
+		if type fss_chain_resolve_node_hops >/dev/null 2>&1; then
+			if ! ipv6_hops="$(fss_chain_resolve_node_hops "${ipv6_target}" 2>/dev/null)"; then
+				ipv6_chain_ok="0"
+				fss_shunt_log "IPv6 独立节点 #${ipv6_target} 链式代理校验失败（${FSS_CHAIN_ERROR_REASON}），保留主代理并启用 IPv6 防火墙拦截。"
+				FSS_IPV6_RUNTIME_MODE="reject_fw"
+			fi
 		else
-			rm -f "${with_ipv6}"
-			fss_shunt_log "IPv6 独立节点出站生成失败，保留主代理并启用 IPv6 防火墙拦截。"
-			FSS_IPV6_RUNTIME_MODE="reject_fw"
+			ipv6_hops="${ipv6_target}"
+		fi
+		if [ "${ipv6_chain_ok}" = "1" ]; then
+			local with_ipv6="${ids_file}.ipv6"
+			cp -f "${ids_file}" "${with_ipv6}" || return 1
+			printf '%s\n' "${ipv6_hops}" | sed '/^$/d' >> "${with_ipv6}"
+			sort -u "${with_ipv6}" -o "${with_ipv6}" 2>/dev/null || true
+			if fss_shunt_try_prepare_webtest_outbounds "${with_ipv6}"; then
+				mv -f "${with_ipv6}" "${ids_file}" || return 1
+				while IFS= read -r ipv6_hop_id
+				do
+					[ -n "${ipv6_hop_id}" ] || continue
+					[ "${ipv6_hop_id}" = "${ipv6_target}" ] && continue
+					echo "${ipv6_hop_id}" >> "${chain_dep_file}"
+				done <<-EOF
+${ipv6_hops}
+EOF
+				sort -u "${chain_dep_file}" -o "${chain_dep_file}" 2>/dev/null || true
+			else
+				rm -f "${with_ipv6}"
+				fss_shunt_log "IPv6 独立节点出站生成失败，保留主代理并启用 IPv6 防火墙拦截。"
+				FSS_IPV6_RUNTIME_MODE="reject_fw"
+				fss_shunt_try_prepare_webtest_outbounds "${ids_file}" || return 1
+			fi
+		else
 			fss_shunt_try_prepare_webtest_outbounds "${ids_file}" || return 1
 		fi
 	else

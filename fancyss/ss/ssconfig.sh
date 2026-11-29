@@ -135,6 +135,21 @@ add_wan_bypass_ips_to_ignlist() {
 			;;
 		esac
 	fi
+	if [ -n "${FSS_CHAIN_EXTRA_BYPASS_IPS:-}" ]; then
+		for _ip in ${FSS_CHAIN_EXTRA_BYPASS_IPS}; do
+			[ -n "${_ip}" ] || continue
+			case "${_ip}" in
+			*:*)
+				ipset -! add ignlist6 "${_ip}" >/dev/null 2>&1 || true
+				;;
+			*)
+				if printf '%s' "${_ip}" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+					ipset -! add ignlist "${_ip}" >/dev/null 2>&1 || true
+				fi
+				;;
+			esac
+		done
+	fi
 }
 
 warn_xray_allow_insecure_removed() {
@@ -3977,11 +3992,227 @@ EOF
 	return 0
 }
 
+record_chain_bypass_host_or_ip() {
+	local host="$1"
+	local resolved_ip=""
+
+	[ -n "${host}" ] || return 0
+	case "${host}" in
+	127.*|::1|localhost)
+		return 0
+		;;
+	esac
+	if printf '%s' "${host}" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+		case " ${FSS_CHAIN_EXTRA_BYPASS_IPS:-} " in
+		*" ${host} "*) ;;
+		*) FSS_CHAIN_EXTRA_BYPASS_IPS="${FSS_CHAIN_EXTRA_BYPASS_IPS:+${FSS_CHAIN_EXTRA_BYPASS_IPS} }${host}" ;;
+		esac
+		ipset -! add ignlist "${host}" >/dev/null 2>&1 || true
+		return 0
+	fi
+	if printf '%s' "${host}" | grep -Fq ':'; then
+		case " ${FSS_CHAIN_EXTRA_BYPASS_IPS:-} " in
+		*" ${host} "*) ;;
+		*) FSS_CHAIN_EXTRA_BYPASS_IPS="${FSS_CHAIN_EXTRA_BYPASS_IPS:+${FSS_CHAIN_EXTRA_BYPASS_IPS} }${host}" ;;
+		esac
+		ipset -! add ignlist6 "${host}" >/dev/null 2>&1 || true
+		return 0
+	fi
+	if [ -x "/koolshare/bin/dnsclient" ]; then
+		resolved_ip="$(run dnsclient -46 -p 53 -t 1 -i 1 @127.0.0.1 "${host}" 2>/dev/null | head -n1)" || resolved_ip=""
+	fi
+	if [ -z "${resolved_ip}" ] && type nslookup >/dev/null 2>&1; then
+		resolved_ip="$(nslookup "${host}" 2>/dev/null | awk '/^Address [0-9]+: /{print $3}' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | grep -v '^127\.' | head -n1)" || resolved_ip=""
+	fi
+	if [ -n "${resolved_ip}" ]; then
+		record_chain_bypass_host_or_ip "${resolved_ip}"
+	fi
+	return 0
+}
+
+record_chain_bypass_addrs_from_config() {
+	local config_file="$1"
+	local addr=""
+
+	[ -s "${config_file}" ] || return 0
+	while IFS= read -r addr
+	do
+		[ -n "${addr}" ] || continue
+		record_chain_bypass_host_or_ip "${addr}"
+	done <<-EOF
+$(run jq -r '
+	(.outbounds // [])
+	| map(select((.protocol // "") != "freedom" and (.protocol // "") != "blackhole" and (.protocol // "") != "dns"))
+	| map(
+		[
+			(.settings.vnext[]?.address // empty),
+			(.settings.servers[]?.address // empty),
+			(.settings.address // empty)
+		] | .[]
+	)
+	| map(select(type == "string" and length > 0))
+	| unique
+	| .[]
+' "${config_file}" 2>/dev/null)
+EOF
+	return 0
+}
+
+validate_chain_proxy_preflight() {
+	local cur_id="${ssconf_basic_node:-}"
+	local hops=""
+	local default_target=""
+
+	[ -n "${cur_id}" ] || cur_id="$(fss_get_current_node_id 2>/dev/null)" || cur_id=""
+	[ -n "${cur_id}" ] || return 0
+	type fss_chain_resolve_node_hops >/dev/null 2>&1 || return 0
+
+	if [ "${ss_basic_mode}" = "7" ]; then
+		if ! fss_chain_resolve_node_hops "${cur_id}" >/dev/null 2>&1; then
+			echo_date "❌链式代理启动前校验失败（当前主节点 #${cur_id}）：${FSS_CHAIN_ERROR_REASON}"
+			return 1
+		fi
+		fss_require_shunt_lib >/dev/null 2>&1 || return 0
+		default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)" || default_target=""
+		if [ -n "${default_target}" ] && ! fss_shunt_target_is_special "${default_target}" && [ "${default_target}" != "${cur_id}" ]; then
+			if ! fss_chain_resolve_node_hops "${default_target}" >/dev/null 2>&1; then
+				echo_date "❌链式代理启动前校验失败（分流兜底节点 #${default_target}）：${FSS_CHAIN_ERROR_REASON}"
+				return 1
+			fi
+		fi
+		return 0
+	fi
+
+	fss_node_get_dialer_proxy_meta "${cur_id}" >/dev/null 2>&1 || return 0
+	if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+		if ! hops="$(fss_chain_resolve_node_hops "${cur_id}" 2>/dev/null)"; then
+			echo_date "❌链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
+			return 1
+		fi
+	fi
+	return 0
+}
+
+apply_xray_chain_proxy_to_config() {
+	local config_file="$1"
+	local node_id="${2:-${ssconf_basic_node:-}}"
+	local hops=""
+	local dep_ids_file=""
+	local hop_id=""
+	local first_hop=""
+	local extra_arr_file=""
+	local tmp_file=""
+	local src_out=""
+	local src_extra=""
+	local chain_label=""
+
+	[ -s "${config_file}" ] || return 1
+	[ -n "${node_id}" ] || node_id="$(fss_get_current_node_id 2>/dev/null)" || node_id=""
+	record_chain_bypass_addrs_from_config "${config_file}"
+	[ -n "${node_id}" ] || return 0
+	type fss_node_get_dialer_proxy_meta >/dev/null 2>&1 || return 0
+
+	fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 0
+	if [ -z "${FSS_NODE_DIALER_PROXY}" ] && [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" != "1" ]; then
+		return 0
+	fi
+
+	if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
+		echo_date "❌链式代理配置失败：${FSS_CHAIN_ERROR_REASON}"
+		return 1
+	fi
+
+	first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
+	[ -n "${first_hop}" ] || return 0
+
+	fss_require_shunt_lib >/dev/null 2>&1 || {
+		echo_date "❌链式代理配置失败：无法加载分流出站生成库。"
+		return 1
+	}
+	mkdir -p "${FSS_SHUNT_RUNTIME_DIR:-/tmp/fancyss_shunt}" >/dev/null 2>&1 || return 1
+	dep_ids_file="${FSS_SHUNT_RUNTIME_DIR:-/tmp/fancyss_shunt}/chain_single_ids.$$"
+	printf '%s\n' "${hops}" | sed '1d' | sed '/^$/d' | awk '!seen[$0]++' > "${dep_ids_file}" || return 1
+	if ! fss_shunt_try_prepare_webtest_outbounds "${dep_ids_file}"; then
+		rm -f "${dep_ids_file}" >/dev/null 2>&1
+		echo_date "❌链式代理配置失败：生成前置代理出站配置失败。"
+		return 1
+	fi
+
+	extra_arr_file="${config_file}.chain_obs.$$"
+	printf '[]\n' > "${extra_arr_file}" || {
+		rm -f "${dep_ids_file}" "${extra_arr_file}" >/dev/null 2>&1
+		return 1
+	}
+
+	while IFS= read -r hop_id
+	do
+		[ -n "${hop_id}" ] || continue
+		src_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${hop_id}_outbounds.json"
+		src_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${hop_id}_extra_outbounds.json"
+		if [ ! -s "${src_out}" ]; then
+			rm -f "${dep_ids_file}" "${extra_arr_file}" >/dev/null 2>&1
+			echo_date "❌链式代理配置失败：前置代理节点 #${hop_id} 出站文件缺失。"
+			return 1
+		fi
+		if ! run jq --slurpfile ob "${src_out}" '. + [$ob[0]]' "${extra_arr_file}" > "${extra_arr_file}.tmp" 2>/dev/null; then
+			rm -f "${dep_ids_file}" "${extra_arr_file}" "${extra_arr_file}.tmp" >/dev/null 2>&1
+			return 1
+		fi
+		mv -f "${extra_arr_file}.tmp" "${extra_arr_file}"
+		if [ -s "${src_extra}" ]; then
+			if ! run jq --slurpfile ex "${src_extra}" '. + ($ex[0] // [])' "${extra_arr_file}" > "${extra_arr_file}.tmp" 2>/dev/null; then
+				rm -f "${dep_ids_file}" "${extra_arr_file}" "${extra_arr_file}.tmp" >/dev/null 2>&1
+				return 1
+			fi
+			mv -f "${extra_arr_file}.tmp" "${extra_arr_file}"
+		fi
+	done < "${dep_ids_file}"
+	rm -f "${dep_ids_file}" >/dev/null 2>&1
+
+	tmp_file="${config_file}.chain.$$"
+	if ! run jq --arg dp "proxy${first_hop}" --slurpfile deps "${extra_arr_file}" '
+		def attach_dp($ob; $dp):
+			if (($ob.protocol // "") == "freedom" or ($ob.protocol // "") == "blackhole" or ($ob.protocol // "") == "dns") then
+				$ob
+			elif (($ob.streamSettings.sockopt.dialerProxy // "") != "" or ($ob.proxySettings.tag // "") != "") then
+				$ob
+			else
+				($ob
+					| .streamSettings = ((.streamSettings // {}) | if type == "object" then . else {} end)
+					| .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | if type == "object" then . else {} end) + {"dialerProxy": $dp}))
+			end;
+		(.outbounds // []) as $base
+		| ($base | map(attach_dp(.; $dp))) as $patched_base
+		| ($patched_base | map(.tag // empty) | map({key: ., value: true}) | from_entries) as $base_tags
+		| (reduce ($deps[0] // [])[] as $d ({"seen": $base_tags, "items": []};
+			($d.tag // "") as $t
+			| if $t != "" and .seen[$t] then .
+			  else .seen[$t] = true | .items += [$d]
+			  end
+		  )).items as $dedup_deps
+		| .outbounds = ($patched_base + $dedup_deps)
+	' "${config_file}" > "${tmp_file}" 2>/dev/null; then
+		rm -f "${tmp_file}" "${extra_arr_file}" >/dev/null 2>&1
+		echo_date "❌链式代理配置失败：合并前置代理出站到 Xray 配置时出错。"
+		return 1
+	fi
+	rm -f "${extra_arr_file}" >/dev/null 2>&1
+	mv -f "${tmp_file}" "${config_file}"
+	record_chain_bypass_addrs_from_config "${config_file}"
+	chain_label="$(fss_chain_format_path_label "${node_id}" 2>/dev/null)" || chain_label="#${node_id} -> #${first_hop}"
+	echo_date "🔗已注入链式代理出站：${chain_label}"
+	return 0
+}
+
 prepare_single_node_ipv6_outbound_json() {
 	local target_id="$1"
 	local out_file="$2"
+	local extra_out_file="${3:-}"
 	local ids_file=""
+	local hops=""
+	local hop_id=""
 	local src_out=""
+	local src_extra=""
 	local srv_addr=""
 
 	[ -n "${target_id}" ] && [ -n "${out_file}" ] || return 1
@@ -3989,17 +4220,53 @@ prepare_single_node_ipv6_outbound_json() {
 	if type fss_shunt_target_is_proxy_node >/dev/null 2>&1 && ! fss_shunt_target_is_proxy_node "${target_id}"; then
 		return 1
 	fi
+	if type fss_chain_resolve_node_hops >/dev/null 2>&1; then
+		if ! hops="$(fss_chain_resolve_node_hops "${target_id}" 2>/dev/null)"; then
+			echo_date "⚠️IPv6出口节点[#${target_id}]链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
+			return 1
+		fi
+	else
+		hops="${target_id}"
+	fi
 	mkdir -p "${FSS_SHUNT_RUNTIME_DIR:-/tmp/fancyss_shunt}" >/dev/null 2>&1 || return 1
 	ids_file="${FSS_SHUNT_RUNTIME_DIR:-/tmp/fancyss_shunt}/ipv6_single_ids.$$"
-	printf '%s\n' "${target_id}" > "${ids_file}" || return 1
+	printf '%s\n' "${hops}" | sed '/^$/d' | awk '!seen[$0]++' > "${ids_file}" || return 1
 	if ! fss_shunt_try_prepare_webtest_outbounds "${ids_file}"; then
 		rm -f "${ids_file}" >/dev/null 2>&1
 		return 1
 	fi
-	rm -f "${ids_file}" >/dev/null 2>&1
 	src_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json"
-	[ -s "${src_out}" ] || return 1
-	cp -f "${src_out}" "${out_file}" || return 1
+	if [ ! -s "${src_out}" ]; then
+		rm -f "${ids_file}" >/dev/null 2>&1
+		return 1
+	fi
+	cp -f "${src_out}" "${out_file}" || {
+		rm -f "${ids_file}" >/dev/null 2>&1
+		return 1
+	}
+	if [ -n "${extra_out_file}" ]; then
+		printf '[]\n' > "${extra_out_file}"
+		src_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_extra_outbounds.json"
+		if [ -s "${src_extra}" ]; then
+			run jq --slurpfile ex "${src_extra}" '. + ($ex[0] // [])' "${extra_out_file}" > "${extra_out_file}.tmp" 2>/dev/null && mv -f "${extra_out_file}.tmp" "${extra_out_file}"
+		fi
+		while IFS= read -r hop_id
+		do
+			[ -n "${hop_id}" ] || continue
+			[ "${hop_id}" = "${target_id}" ] && continue
+			src_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${hop_id}_outbounds.json"
+			src_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${hop_id}_extra_outbounds.json"
+			[ -s "${src_out}" ] || {
+				rm -f "${ids_file}" "${extra_out_file}" >/dev/null 2>&1
+				return 1
+			}
+			run jq --slurpfile ob "${src_out}" '. + [$ob[0]]' "${extra_out_file}" > "${extra_out_file}.tmp" 2>/dev/null && mv -f "${extra_out_file}.tmp" "${extra_out_file}"
+			if [ -s "${src_extra}" ]; then
+				run jq --slurpfile ex "${src_extra}" '. + ($ex[0] // [])' "${extra_out_file}" > "${extra_out_file}.tmp" 2>/dev/null && mv -f "${extra_out_file}.tmp" "${extra_out_file}"
+			fi
+		done < "${ids_file}"
+	fi
+	rm -f "${ids_file}" >/dev/null 2>&1
 	srv_addr="$(run jq -r '[.settings.vnext[]?.address, .settings.servers[]?.address, .settings.address] | map(select(type == "string" and length > 0)) | .[0] // empty' "${out_file}" 2>/dev/null)"
 	if [ -n "${srv_addr}" ]; then
 		FSS_IPV6_EXIT_SERVER_ADDR="${srv_addr}"
@@ -4011,6 +4278,7 @@ append_xray_ipv6_tproxy_inbound() {
 	local config_file="$1"
 	local tmp_file="${config_file}.ipv6"
 	local out_json="${config_file}.ipv6_out.$$"
+	local extra_json="${config_file}.ipv6_extra.$$"
 	local rt_mode="$(ipv6_proxy_runtime_mode)"
 	local target_id=""
 
@@ -4022,14 +4290,24 @@ append_xray_ipv6_tproxy_inbound() {
 	tproxy_v6)
 		if [ "${ss_basic_mode}" != "7" ] && [ "$(get_ipv6_proxy_outbound_mode)" = "node" ]; then
 			target_id="$(ipv6_proxy_resolve_node_id 2>/dev/null)" || target_id=""
-			if [ -z "${target_id}" ] || ! prepare_single_node_ipv6_outbound_json "${target_id}" "${out_json}"; then
-				rm -f "${out_json}" >/dev/null 2>&1
+			if [ -z "${target_id}" ] || ! prepare_single_node_ipv6_outbound_json "${target_id}" "${out_json}" "${extra_json}"; then
+				rm -f "${out_json}" "${extra_json}" >/dev/null 2>&1
 				echo_date "⚠️单节点模式加载IPv6出口节点[${target_id:-空}]出站配置失败，已安全回退为【拦截并回退IPv4（reject）】。"
 				FSS_IPV6_RUNTIME_MODE="reject_fw"
 				return 0
 			fi
-			if ! run jq --slurpfile v6ob "${out_json}" '
+			[ -s "${extra_json}" ] || printf '[]\n' > "${extra_json}"
+			if ! run jq --slurpfile v6ob "${out_json}" --slurpfile v6deps "${extra_json}" '
 				($v6ob[0] + {"tag": "fss_ipv6_out"}) as $ob |
+				((.outbounds // []) | map(select(.tag != "fss_ipv6_out"))) as $base_obs |
+				($base_obs + [$ob]) as $with_main |
+				($with_main | map(.tag // empty) | map({key: ., value: true}) | from_entries) as $seen_tags |
+				(reduce ($v6deps[0] // [])[] as $d ({"seen": $seen_tags, "items": []};
+					($d.tag // "") as $t |
+					if $t != "" and .seen[$t] then .
+					else .seen[$t] = true | .items += [$d]
+					end
+				)).items as $dedup_deps |
 				.inbounds = ((.inbounds // []) | map(select(.tag != "tproxy-in-v6" and .port != 3334))) + [{
 					"tag": "tproxy-in-v6",
 					"listen": "0.0.0.0",
@@ -4040,7 +4318,7 @@ append_xray_ipv6_tproxy_inbound() {
 						"followRedirect": true
 					}
 				}] |
-				.outbounds = ((.outbounds // []) | map(select(.tag != "fss_ipv6_out"))) + [$ob] |
+				.outbounds = ($with_main + $dedup_deps) |
 				.routing = (.routing // {}) |
 				.routing.domainStrategy = (.routing.domainStrategy // "AsIs") |
 				.routing.rules = [{
@@ -4051,13 +4329,14 @@ append_xray_ipv6_tproxy_inbound() {
 					"outboundTag": "fss_ipv6_out"
 				}] + ((.routing.rules // []) | map(select(.ruleTag != "fss_in_ipv6_exit")))
 			' "${config_file}" > "${tmp_file}"; then
-				rm -f "${tmp_file}" "${out_json}" >/dev/null 2>&1
+				rm -f "${tmp_file}" "${out_json}" "${extra_json}" >/dev/null 2>&1
 				echo_date "⚠️注入单节点IPv6出口节点配置失败，已安全回退为【拦截并回退IPv4（reject）】。"
 				FSS_IPV6_RUNTIME_MODE="reject_fw"
 				return 0
 			fi
-			rm -f "${out_json}" >/dev/null 2>&1
+			rm -f "${out_json}" "${extra_json}" >/dev/null 2>&1
 			mv -f "${tmp_file}" "${config_file}"
+			record_chain_bypass_addrs_from_config "${config_file}"
 			echo_date "✅️ 已在单节点Xray配置中注入独立IPv6出口节点[#${target_id}]（入站端口 3334 -> fss_ipv6_out）。"
 			return 0
 		fi
@@ -4997,6 +5276,10 @@ creat_vmess_json() {
 		fi
 		run jq --tab . $VMESS_CONFIG_TEMP >"${VMESS_CONFIG_FILE}"
 		echo_date "$vmess协议配置文件写入成功到${VMESS_CONFIG_FILE}"
+		if ! apply_xray_chain_proxy_to_config "${VMESS_CONFIG_FILE}" "${ssconf_basic_node}"; then
+			echo_date "错误：注入链式代理配置到${VCORE_NAME}配置文件失败！"
+			close_in_five flag
+		fi
 		if ! append_xray_ipv6_tproxy_inbound "${VMESS_CONFIG_FILE}"; then
 			echo_date "错误：追加IPv6透明代理入口到${VCORE_NAME}配置文件失败！"
 			close_in_five flag
@@ -5007,17 +5290,26 @@ creat_vmess_json() {
 		if grep -Eq '"allowInsecure"[[:space:]]*:[[:space:]]*true' "$VMESS_CONFIG_TEMP"; then
 			echo_date "⚠️警告：检测到自定义JSON配置包含 allowInsecure: true，新版 Xray-core 已移除该字段，可能导致配置测试或TLS握手失败，请改用 pinnedPeerCertSha256！"
 		fi
-		local OB=$(cat "$VMESS_CONFIG_TEMP" | run jq .outbound)
-		local OBS=$(cat "$VMESS_CONFIG_TEMP" | run jq .outbounds)
-
-		# 兼容旧格式：outbound
-		if [ "$OB" != "null" ]; then
-			OUTBOUNDS=$(cat "$VMESS_CONFIG_TEMP" | run jq .outbound)
+		local OUTBOUND_LIST_FILE="${VMESS_CONFIG_TEMP}.outbounds.$$"
+		local OUTBOUND_COUNT="0"
+		if ! run jq '
+			if (.outbounds | type) == "array" and ((.outbounds | length) > 0) then
+				.outbounds | map(select(type == "object" and (keys | length) > 0))
+			elif (.outbound | type) == "object" then
+				[.outbound]
+			else
+				[]
+			end
+		' "$VMESS_CONFIG_TEMP" > "${OUTBOUND_LIST_FILE}" 2>/dev/null; then
+			rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+			echo_date "错误：自定义${VCORE_NAME} JSON 配置解析失败，请检查 JSON 格式！"
+			close_in_five flag
 		fi
-		
-		# 新格式：outbound[]
-		if [ "$OBS" != "null" ]; then
-			OUTBOUNDS=$(cat "$VMESS_CONFIG_TEMP" | run jq .outbounds[0])
+		OUTBOUND_COUNT="$(run jq 'length' "${OUTBOUND_LIST_FILE}" 2>/dev/null)" || OUTBOUND_COUNT="0"
+		if [ "${OUTBOUND_COUNT}" -lt 1 ] 2>/dev/null; then
+			rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+			echo_date "错误：自定义${VCORE_NAME} JSON 缺少有效的 outbound/outbounds 出站配置！"
+			close_in_five flag
 		fi
 		local TEMPLATE="{
 							\"log\": {
@@ -5050,10 +5342,22 @@ creat_vmess_json() {
 							]
 						}"
 		echo_date "解析${VCORE_NAME}配置文件..."
-		echo ${TEMPLATE} | run jq --argjson args "$OUTBOUNDS" '. + {outbounds: [$args]}' >"$VMESS_CONFIG_FILE"
+		if ! printf '%s' "${TEMPLATE}" | run jq --slurpfile obs "${OUTBOUND_LIST_FILE}" '. + {outbounds: $obs[0]}' >"$VMESS_CONFIG_FILE"; then
+			rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+			echo_date "错误：写入${VCORE_NAME}自定义JSON配置文件失败！"
+			close_in_five flag
+		fi
+		rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+		if [ "${OUTBOUND_COUNT}" -gt 1 ] 2>/dev/null; then
+			echo_date "🔗检测到自定义${VCORE_NAME} JSON 包含 ${OUTBOUND_COUNT} 个出站（支持多出站链式代理），已完整保留。"
+		fi
 		echo_date "${VCORE_NAME}配置文件写入成功到$VMESS_CONFIG_FILE"
-		if [ -n "${ss_basic_server}" ];then
+		if [ "${OUTBOUND_COUNT}" = "1" ] && [ -n "${ss_basic_server}" ];then
 			rewrite_xray_like_outbound_server "${VMESS_CONFIG_FILE}" "${ss_basic_server}"
+		fi
+		if ! apply_xray_chain_proxy_to_config "${VMESS_CONFIG_FILE}" "${ssconf_basic_node}"; then
+			echo_date "错误：注入链式代理配置到${VCORE_NAME}配置文件失败！"
+			close_in_five flag
 		fi
 		if ! append_xray_dns_relay_inbounds "${VMESS_CONFIG_FILE}"; then
 			echo_date "错误：追加DNS UDP relay入口到${VCORE_NAME}配置文件失败！"
@@ -5272,6 +5576,10 @@ creat_xray_ss_json() {
 	fi
 	run jq --tab . ${SS_CONFIG_TEMP} >${SS_CONFIG_FILE}
 	echo_date "Xray配置文件写入成功到${SS_CONFIG_FILE}"
+	if ! apply_xray_chain_proxy_to_config "${SS_CONFIG_FILE}" "${ssconf_basic_node}"; then
+		echo_date "错误：注入链式代理配置到Xray配置文件失败！"
+		close_in_five flag
+	fi
 	if ! append_xray_ipv6_tproxy_inbound "${SS_CONFIG_FILE}"; then
 		echo_date "错误：追加IPv6透明代理入口到Xray配置文件失败！"
 		close_in_five flag
@@ -5591,6 +5899,10 @@ ${xray_user_json}
 		fi
 		run jq --tab . ${VLESS_CONFIG_TEMP} >${VLESS_CONFIG_FILE}
 		echo_date "Xray配置文件写入成功到${VLESS_CONFIG_FILE}"
+		if ! apply_xray_chain_proxy_to_config "${VLESS_CONFIG_FILE}" "${ssconf_basic_node}"; then
+			echo_date "错误：注入链式代理配置到Xray配置文件失败！"
+			close_in_five flag
+		fi
 		if ! append_xray_ipv6_tproxy_inbound "${VLESS_CONFIG_FILE}"; then
 			echo_date "错误：追加IPv6透明代理入口到Xray配置文件失败！"
 			close_in_five flag
@@ -5601,17 +5913,26 @@ ${xray_user_json}
 		if grep -Eq '"allowInsecure"[[:space:]]*:[[:space:]]*true' "$VLESS_CONFIG_TEMP"; then
 			echo_date "⚠️警告：检测到自定义JSON配置包含 allowInsecure: true，新版 Xray-core 已移除该字段，可能导致配置测试或TLS握手失败，请改用 pinnedPeerCertSha256！"
 		fi
-		local OB=$(cat "$VLESS_CONFIG_TEMP" | run jq .outbound)
-		local OBS=$(cat "$VLESS_CONFIG_TEMP" | run jq .outbounds)
-
-		# 兼容旧格式：outbound
-		if [ "$OB" != "null" ]; then
-			OUTBOUNDS=$(cat "$VLESS_CONFIG_TEMP" | run jq .outbound)
+		local OUTBOUND_LIST_FILE="${VLESS_CONFIG_TEMP}.outbounds.$$"
+		local OUTBOUND_COUNT="0"
+		if ! run jq '
+			if (.outbounds | type) == "array" and ((.outbounds | length) > 0) then
+				.outbounds | map(select(type == "object" and (keys | length) > 0))
+			elif (.outbound | type) == "object" then
+				[.outbound]
+			else
+				[]
+			end
+		' "$VLESS_CONFIG_TEMP" > "${OUTBOUND_LIST_FILE}" 2>/dev/null; then
+			rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+			echo_date "错误：自定义Xray JSON 配置解析失败，请检查 JSON 格式！"
+			close_in_five flag
 		fi
-		
-		# 新格式：outbound[]
-		if [ "$OBS" != "null" ]; then
-			OUTBOUNDS=$(cat "$VLESS_CONFIG_TEMP" | run jq .outbounds[0])
+		OUTBOUND_COUNT="$(run jq 'length' "${OUTBOUND_LIST_FILE}" 2>/dev/null)" || OUTBOUND_COUNT="0"
+		if [ "${OUTBOUND_COUNT}" -lt 1 ] 2>/dev/null; then
+			rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+			echo_date "错误：自定义Xray JSON 缺少有效的 outbound/outbounds 出站配置！"
+			close_in_five flag
 		fi
 		local TEMPLATE="{
 							\"log\": {
@@ -5645,10 +5966,22 @@ ${xray_user_json}
 						}"
 		
 		echo_date "解析Xray配置文件..."
-		echo ${TEMPLATE} | run jq --argjson args "$OUTBOUNDS" '. + {outbounds: [$args]}' >"${VLESS_CONFIG_FILE}"
+		if ! printf '%s' "${TEMPLATE}" | run jq --slurpfile obs "${OUTBOUND_LIST_FILE}" '. + {outbounds: $obs[0]}' >"${VLESS_CONFIG_FILE}"; then
+			rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+			echo_date "错误：写入Xray自定义JSON配置文件失败！"
+			close_in_five flag
+		fi
+		rm -f "${OUTBOUND_LIST_FILE}" >/dev/null 2>&1
+		if [ "${OUTBOUND_COUNT}" -gt 1 ] 2>/dev/null; then
+			echo_date "🔗检测到自定义Xray JSON 包含 ${OUTBOUND_COUNT} 个出站（支持多出站链式代理），已完整保留。"
+		fi
 		echo_date "Xray配置文件写入成功到${VLESS_CONFIG_FILE}"
-		if [ -n "${ss_basic_server}" ];then
+		if [ "${OUTBOUND_COUNT}" = "1" ] && [ -n "${ss_basic_server}" ];then
 			rewrite_xray_like_outbound_server "${VLESS_CONFIG_FILE}" "${ss_basic_server}"
+		fi
+		if ! apply_xray_chain_proxy_to_config "${VLESS_CONFIG_FILE}" "${ssconf_basic_node}"; then
+			echo_date "错误：注入链式代理配置到Xray配置文件失败！"
+			close_in_five flag
 		fi
 		if ! append_xray_dns_relay_inbounds "${VLESS_CONFIG_FILE}"; then
 			echo_date "错误：追加DNS UDP relay入口到Xray配置文件失败！"
@@ -5719,6 +6052,7 @@ creat_shunt_json() {
 		close_in_five flag
 	}
 	resolve_ipv6_exit_server_addr >/dev/null 2>&1 || true
+	record_chain_bypass_addrs_from_config "${shunt_config}" >/dev/null 2>&1 || true
 	test_xray_conf "${shunt_config}"
 	case "$?" in
 	0)
@@ -5886,6 +6220,10 @@ creat_trojan_json(){
 	fi
 	run jq --tab . ${TROJAN_CONFIG_TEMP} >${TROJAN_CONFIG_FILE}
 	echo_date "解析成功！xray的trojan配置文件成功写入到${TROJAN_CONFIG_FILE}"
+	if ! apply_xray_chain_proxy_to_config "${TROJAN_CONFIG_FILE}" "${ssconf_basic_node}"; then
+		echo_date "错误：注入链式代理配置到Xray配置文件失败！"
+		close_in_five flag
+	fi
 	if ! append_xray_ipv6_tproxy_inbound "${TROJAN_CONFIG_FILE}"; then
 		echo_date "错误：追加IPv6透明代理入口到Xray配置文件失败！"
 		close_in_five flag
@@ -6035,6 +6373,10 @@ creat_hy2_json(){
 	fi
 	run jq --tab . ${HY2_CONFIG_TEMP} >${HY2_CONFIG_FILE}
 	echo_date "解析成功！xray的hysteria2配置文件成功写入到${HY2_CONFIG_FILE}"
+	if ! apply_xray_chain_proxy_to_config "${HY2_CONFIG_FILE}" "${ssconf_basic_node}"; then
+		echo_date "错误：注入链式代理配置到Xray配置文件失败！"
+		close_in_five flag
+	fi
 	if ! append_xray_ipv6_tproxy_inbound "${HY2_CONFIG_FILE}"; then
 		echo_date "错误：追加IPv6透明代理入口到Xray配置文件失败！"
 		close_in_five flag
@@ -8866,6 +9208,10 @@ apply_ss() {
 		echo_date "IPv6 filter 表不可用，保留当前服务和出口配置，中止启动。"
 		return 1
 	fi
+	if type validate_chain_proxy_preflight >/dev/null 2>&1 && ! validate_chain_proxy_preflight; then
+		echo_date "链式代理预检未通过，保留当前服务和防火墙状态，中止启动。"
+		return 1
+	fi
 	if [ "${ss_basic_status}" == "1" ];then
 		FSS_FAIL_CLOSED_RESTART="1"
 		if shunt_hot_restart_eligible; then
@@ -8913,6 +9259,8 @@ apply_ss() {
 		[ "${ss_basic_type}" == "8" ] && creat_hy2_json
 	fi
 	if [ -n "${FSS_IPV6_EXIT_SERVER_ADDR:-}" ]; then
+		add_wan_bypass_ips_to_ignlist
+	elif [ -n "${FSS_CHAIN_EXTRA_BYPASS_IPS:-}" ]; then
 		add_wan_bypass_ips_to_ignlist
 	fi
 

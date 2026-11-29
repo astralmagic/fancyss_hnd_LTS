@@ -1678,6 +1678,7 @@ sub_try_parse_uri_lines_with_tool(){
 	fi
 	rm -f "${subtool_log_file}" >/dev/null 2>&1
 	if [ -s "${output_file}" ];then
+		sub_annotate_parsed_nodes_with_clash_dialer "${input_file}" "${output_file}" >/dev/null 2>&1 || true
 		local kept_total=0
 		kept_total=$(wc -l < "${output_file}" 2>/dev/null | tr -d ' ')
 		[ -n "${kept_total}" ] || kept_total=0
@@ -3610,6 +3611,22 @@ sub_node_tool_plan_needs_runtime_cache_refresh(){
 	' "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" 2>/dev/null
 }
 
+sub_has_any_chain_dialer_nodes(){
+	local node_id=""
+	[ "${SUB_STORAGE_SCHEMA}" = "2" ] || return 1
+	while IFS= read -r node_id
+	do
+		[ -n "${node_id}" ] || continue
+		fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || continue
+		if [ -n "${FSS_NODE_DIALER_PROXY}${FSS_NODE_DIALER_PROXY_IDENTITY}" ];then
+			return 0
+		fi
+	done <<-EOF
+$(sub_list_node_ids 2>/dev/null)
+EOF
+	return 1
+}
+
 sub_should_run_reference_postwrite(){
 	local mode=""
 	mode="$(dbus get ss_basic_mode)"
@@ -3620,6 +3637,7 @@ sub_should_run_reference_postwrite(){
 		return 0
 	fi
 	[ -z "$(dbus get ss_basic_proxy_ipv6_node)$(dbus get ss_basic_proxy_ipv6_node_identity)" ] || return 0
+	sub_has_any_chain_dialer_nodes && return 0
 	sub_node_tool_plan_current_changed && return 0
 	sub_node_tool_plan_failover_changed && return 0
 	return 1
@@ -3836,6 +3854,7 @@ sub_apply_shunt_reference_rewrite(){
 
 	rules_b64="$(dbus get ss_basic_shunt_rules)"
 	[ -n "${rules_b64}" ] || {
+		sub_reconcile_chain_dialer_references
 		[ "${changed_default}" -gt 0 -o "${synced_identities}" -gt 0 -o "${unresolved}" -gt 0 ] && echo_date "🧭分流引用已同步：兜底调整 ${changed_default} 项，规则调整 ${changed_rules} 项，补全 identity ${synced_identities} 项，未解析 ${unresolved} 项。"
 		return 0
 	}
@@ -3915,7 +3934,537 @@ sub_apply_shunt_reference_rewrite(){
 		dbus set ss_basic_shunt_rules="$(fss_b64_encode "${new_json}")"
 	fi
 	rm -f "${rules_file}" "${updated_rules_file}"
+	sub_reconcile_chain_dialer_references
 	[ "${changed_default}" -gt 0 -o "${changed_rules}" -gt 0 -o "${synced_identities}" -gt 0 -o "${unresolved}" -gt 0 ] && echo_date "🧭分流引用已同步：兜底调整 ${changed_default} 项，规则调整 ${changed_rules} 项，补全 identity ${synced_identities} 项，未解析 ${unresolved} 项。"
+	return 0
+}
+
+sub_extract_clash_dialer_proxy_map(){
+	local yaml_file="$1"
+	local out_tsv="$2"
+
+	[ -f "${yaml_file}" ] || return 1
+	[ -n "${out_tsv}" ] || return 1
+	grep -Eq '^[[:space:]]*proxies[[:space:]]*:' "${yaml_file}" 2>/dev/null || return 1
+	grep -Eq 'dialer-proxy[[:space:]]*:' "${yaml_file}" 2>/dev/null || return 1
+
+	awk '
+		function trim(s) {
+			sub(/^[ \t\r\n]+/, "", s)
+			sub(/[ \t\r\n]+$/, "", s)
+			return s
+		}
+		function unquote(s, c1, c2) {
+			s = trim(s)
+			if (length(s) >= 2) {
+				c1 = substr(s, 1, 1)
+				c2 = substr(s, length(s), 1)
+				if (c1 == "\"" && c2 == "\"") {
+					s = substr(s, 2, length(s) - 2)
+					gsub(/\\"/, "\"", s)
+					gsub(/\\\\/, "\\", s)
+					return s
+				}
+				if (c1 == "\x27" && c2 == "\x27") {
+					s = substr(s, 2, length(s) - 2)
+					gsub(/\x27\x27/, "\x27", s)
+					return s
+				}
+			}
+			# strip inline yaml comment for unquoted values
+			sub(/[ \t]+#.*$/, "", s)
+			return trim(s)
+		}
+		function line_indent(line, m) {
+			match(line, /^[ ]*/)
+			return RLENGTH
+		}
+		function split_flow_kv(body, out,    i, ch, in_sq, in_dq, depth, tok, len, colon_pos, k, v) {
+			delete out
+			in_sq = 0; in_dq = 0; depth = 0; tok = ""
+			len = length(body)
+			for (i = 1; i <= len + 1; i++) {
+				ch = (i <= len) ? substr(body, i, 1) : ","
+				if (in_dq) {
+					tok = tok ch
+					if (ch == "\\" && i < len) {
+						i++
+						tok = tok substr(body, i, 1)
+					} else if (ch == "\"") {
+						in_dq = 0
+					}
+					continue
+				}
+				if (in_sq) {
+					tok = tok ch
+					if (ch == "\x27") {
+						if (i < len && substr(body, i + 1, 1) == "\x27") {
+							i++
+							tok = tok "\x27"
+						} else {
+							in_sq = 0
+						}
+					}
+					continue
+				}
+				if (ch == "\"") { in_dq = 1; tok = tok ch; continue }
+				if (ch == "\x27") { in_sq = 1; tok = tok ch; continue }
+				if (ch == "{" || ch == "[") { depth++; tok = tok ch; continue }
+				if (ch == "}" || ch == "]") { if (depth > 0) depth--; tok = tok ch; continue }
+				if (ch == "," && depth == 0) {
+					tok = trim(tok)
+					colon_pos = index(tok, ":")
+					if (colon_pos > 1) {
+						k = trim(substr(tok, 1, colon_pos - 1))
+						v = trim(substr(tok, colon_pos + 1))
+						out[k] = v
+					}
+					tok = ""
+				} else {
+					tok = tok ch
+				}
+			}
+		}
+		function split_flow_list(body, out,    i, ch, in_sq, in_dq, tok, len, n) {
+			delete out
+			n = 0; in_sq = 0; in_dq = 0; tok = ""
+			body = trim(body)
+			if (substr(body, 1, 1) == "[" && substr(body, length(body), 1) == "]") {
+				body = substr(body, 2, length(body) - 2)
+			}
+			len = length(body)
+			for (i = 1; i <= len + 1; i++) {
+				ch = (i <= len) ? substr(body, i, 1) : ","
+				if (in_dq) {
+					tok = tok ch
+					if (ch == "\\" && i < len) { i++; tok = tok substr(body, i, 1) }
+					else if (ch == "\"") in_dq = 0
+					continue
+				}
+				if (in_sq) {
+					tok = tok ch
+					if (ch == "\x27") in_sq = 0
+					continue
+				}
+				if (ch == "\"") { in_dq = 1; tok = tok ch; continue }
+				if (ch == "\x27") { in_sq = 1; tok = tok ch; continue }
+				if (ch == ",") {
+					tok = unquote(tok)
+					if (tok != "") out[++n] = tok
+					tok = ""
+				} else {
+					tok = tok ch
+				}
+			}
+			return n
+		}
+		function flush_proxy() {
+			if (cur_p_name != "" && cur_p_dialer != "") {
+				proxy_order[++proxy_dialer_cnt] = cur_p_name
+				proxy_dialer[cur_p_name] = cur_p_dialer
+			}
+			cur_p_name = ""
+			cur_p_dialer = ""
+		}
+		function flush_group() {
+			if (cur_g_name != "") {
+				group_exists[cur_g_name] = 1
+				group_member_cnt[cur_g_name] = cur_g_cnt
+				if (cur_g_cnt == 1) {
+					group_single_member[cur_g_name] = cur_g_first
+				}
+			}
+			cur_g_name = ""
+			cur_g_cnt = 0
+			cur_g_first = ""
+			in_group_proxies = 0
+		}
+		function add_group_member(val) {
+			val = unquote(val)
+			if (val == "" || val == "DIRECT" || val == "REJECT") return
+			cur_g_cnt++
+			if (cur_g_cnt == 1) cur_g_first = val
+		}
+		{
+			sub(/\r$/, "", $0)
+			raw = $0
+			tr = trim(raw)
+			if (tr == "" || substr(tr, 1, 1) == "#") next
+			ind = line_indent(raw)
+
+			# Top-level section switch
+			if (ind == 0 && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
+				flush_proxy()
+				flush_group()
+				if (tr ~ /^proxies[ \t]*:/) {
+					section = "proxies"
+					section_indent = ind
+				} else if (tr ~ /^proxy-groups[ \t]*:/) {
+					section = "groups"
+					section_indent = ind
+				} else {
+					section = ""
+				}
+				next
+			}
+
+			if (section == "proxies") {
+				if (tr ~ /^-[ \t]/) {
+					flush_proxy()
+					item_indent = ind
+					rest = trim(substr(tr, 2))
+					if (substr(rest, 1, 1) == "{" && substr(rest, length(rest), 1) == "}") {
+						split_flow_kv(substr(rest, 2, length(rest) - 2), kv)
+						if ("name" in kv) cur_p_name = unquote(kv["name"])
+						if ("dialer-proxy" in kv) cur_p_dialer = unquote(kv["dialer-proxy"])
+						flush_proxy()
+					} else {
+						cpos = index(rest, ":")
+						if (cpos > 1) {
+							k = trim(substr(rest, 1, cpos - 1))
+							v = trim(substr(rest, cpos + 1))
+							if (k == "name") cur_p_name = unquote(v)
+							else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
+						}
+					}
+				} else if (ind > item_indent) {
+					cpos = index(tr, ":")
+					if (cpos > 1) {
+						k = trim(substr(tr, 1, cpos - 1))
+						v = trim(substr(tr, cpos + 1))
+						if (k == "name" && cur_p_name == "") cur_p_name = unquote(v)
+						else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
+					}
+				}
+			} else if (section == "groups") {
+				if (tr ~ /^-[ \t]/ && (!in_group_proxies || ind <= group_item_indent)) {
+					flush_group()
+					group_item_indent = ind
+					rest = trim(substr(tr, 2))
+					if (substr(rest, 1, 1) == "{" && substr(rest, length(rest), 1) == "}") {
+						split_flow_kv(substr(rest, 2, length(rest) - 2), kv)
+						if ("name" in kv) cur_g_name = unquote(kv["name"])
+						if ("proxies" in kv) {
+							n = split_flow_list(kv["proxies"], arr)
+							for (i = 1; i <= n; i++) add_group_member(arr[i])
+						}
+						flush_group()
+					} else {
+						cpos = index(rest, ":")
+						if (cpos > 1) {
+							k = trim(substr(rest, 1, cpos - 1))
+							v = trim(substr(rest, cpos + 1))
+							if (k == "name") cur_g_name = unquote(v)
+						}
+					}
+				} else if (in_group_proxies && tr ~ /^-[ \t]/ && ind > group_proxies_indent) {
+					add_group_member(substr(tr, 2))
+				} else if (ind > group_item_indent) {
+					in_group_proxies = 0
+					cpos = index(tr, ":")
+					if (cpos > 1) {
+						k = trim(substr(tr, 1, cpos - 1))
+						v = trim(substr(tr, cpos + 1))
+						if (k == "name" && cur_g_name == "") cur_g_name = unquote(v)
+						else if (k == "proxies") {
+							if (substr(v, 1, 1) == "[") {
+								n = split_flow_list(v, arr)
+								for (i = 1; i <= n; i++) add_group_member(arr[i])
+							} else {
+								in_group_proxies = 1
+								group_proxies_indent = ind
+							}
+						}
+					}
+				}
+			}
+		}
+		END {
+			flush_proxy()
+			flush_group()
+			for (i = 1; i <= proxy_dialer_cnt; i++) {
+				pname = proxy_order[i]
+				target = proxy_dialer[pname]
+				kind = "proxy"
+				depth = 0
+				while ((target in group_exists) && depth < 5) {
+					if (group_member_cnt[target] == 1 && group_single_member[target] != "") {
+						target = group_single_member[target]
+						depth++
+					} else {
+						kind = "group"
+						break
+					}
+				}
+				if (pname != "" && target != "") {
+					printf "%s\t%s\t%s\n", pname, target, kind
+				}
+			}
+		}
+	' "${yaml_file}" > "${out_tsv}" 2>/dev/null
+	[ -s "${out_tsv}" ]
+}
+
+sub_annotate_parsed_nodes_with_clash_dialer(){
+	local input_file="$1"
+	local parsed_file="$2"
+	local map_tsv="${parsed_file}.dialer_map.$$"
+	local map_json="${parsed_file}.dialer_map.$$.json"
+	local out_tmp="${parsed_file}.dialer_tmp.$$"
+
+	[ -f "${input_file}" ] && [ -s "${parsed_file}" ] || return 0
+	if ! sub_extract_clash_dialer_proxy_map "${input_file}" "${map_tsv}"; then
+		rm -f "${map_tsv}" >/dev/null 2>&1
+		return 0
+	fi
+	if ! jq -Rn '
+		reduce inputs as $line ({};
+			($line | split("\t")) as $parts
+			| if ($parts | length) >= 2 and ($parts[0] != "") and ($parts[1] != "") then
+				.[$parts[0]] = {"target": $parts[1], "kind": ($parts[2] // "proxy")}
+			  else . end
+		)
+	' < "${map_tsv}" > "${map_json}" 2>/dev/null; then
+		rm -f "${map_tsv}" "${map_json}" >/dev/null 2>&1
+		return 1
+	fi
+	if jq -c --slurpfile dmap "${map_json}" '
+		($dmap[0] // {}) as $m
+		| (.name // "") as $n
+		| if ($n != "" and ($m | has($n))) then
+			. + {
+				"_clash_dialer_proxy_raw": $m[$n].target,
+				"_clash_dialer_proxy_kind": $m[$n].kind,
+				"_dialer_proxy_name": $m[$n].target
+			}
+		  else
+			.
+		  end
+	' "${parsed_file}" > "${out_tmp}" 2>/dev/null && [ -s "${out_tmp}" ]; then
+		mv -f "${out_tmp}" "${parsed_file}"
+	else
+		rm -f "${out_tmp}" >/dev/null 2>&1
+	fi
+	rm -f "${map_tsv}" "${map_json}" >/dev/null 2>&1
+	return 0
+}
+
+sub_bind_clash_dialer_proxies_in_schema2(){
+	local jq_bin=""
+	local all_ids=""
+	local node_id=""
+	local node_json=""
+	local raw_target=""
+	local target_kind=""
+	local src_profile=""
+	local src_scope=""
+	local src_name=""
+	local cand_id=""
+	local cand_name=""
+	local cand_profile=""
+	local cand_scope=""
+	local match_id=""
+	local scope_match_id=""
+	local scope_match_cnt=0
+	local global_match_id=""
+	local global_match_cnt=0
+	local target_ident=""
+	local target_name=""
+	local updated_json=""
+	local bound_cnt=0
+	local unresolved_cnt=0
+	local index_file=""
+	local sep="$(printf '\037')"
+
+	[ "${SUB_STORAGE_SCHEMA}" = "2" ] || return 0
+	jq_bin="$(fss_pick_jq_bin 2>/dev/null)" || return 0
+	all_ids="$(sub_list_node_ids 2>/dev/null)" || return 0
+	[ -n "${all_ids}" ] || return 0
+
+	index_file="${DIR:-/tmp}/clash_dialer_idx.$$.tsv"
+	: > "${index_file}"
+	local has_pending="0"
+	while IFS= read -r node_id
+	do
+		[ -n "${node_id}" ] || continue
+		node_json="$(fss_v2_get_node_json_by_id "${node_id}" 2>/dev/null)" || continue
+		local packed=""
+		packed="$(printf '%s' "${node_json}" | "${jq_bin}" -r --arg id "${node_id}" '[
+			$id,
+			(.name // "" | tostring),
+			(._profile_id // "" | tostring),
+			(._source_scope // "" | tostring),
+			(._clash_dialer_proxy_raw // "" | tostring),
+			(._clash_dialer_proxy_kind // "" | tostring)
+		] | join("\u001f")' 2>/dev/null)" || continue
+		printf '%s\n' "${packed}" >> "${index_file}"
+		case "${packed}" in
+		*"${sep}${sep}"*) ;;
+		esac
+		IFS="${sep}" read -r _i _n _p _s raw_target _k <<-EOF
+${packed}
+EOF
+		[ -n "${raw_target}" ] && has_pending="1"
+	done <<-EOF
+${all_ids}
+EOF
+
+	if [ "${has_pending}" != "1" ]; then
+		rm -f "${index_file}" >/dev/null 2>&1
+		return 0
+	fi
+
+	while IFS="${sep}" read -r node_id src_name src_profile src_scope raw_target target_kind
+	do
+		[ -n "${node_id}" ] && [ -n "${raw_target}" ] || continue
+		match_id=""
+		if [ "${target_kind}" = "group" ]; then
+			match_id=""
+		else
+			scope_match_id=""
+			scope_match_cnt=0
+			global_match_id=""
+			global_match_cnt=0
+			while IFS="${sep}" read -r cand_id cand_name cand_profile cand_scope _cr _ck
+			do
+				[ -n "${cand_id}" ] || continue
+				[ "${cand_id}" = "${node_id}" ] && continue
+				[ "${cand_name}" = "${raw_target}" ] || continue
+				global_match_cnt=$((global_match_cnt + 1))
+				global_match_id="${cand_id}"
+				if [ -n "${src_profile}" ] && [ "${cand_profile}" = "${src_profile}" ]; then
+					scope_match_cnt=$((scope_match_cnt + 1))
+					scope_match_id="${cand_id}"
+				elif [ -n "${src_scope}" ] && [ "${cand_scope}" = "${src_scope}" ]; then
+					scope_match_cnt=$((scope_match_cnt + 1))
+					scope_match_id="${cand_id}"
+				fi
+			done < "${index_file}"
+			if [ "${scope_match_cnt}" = "1" ]; then
+				match_id="${scope_match_id}"
+			elif [ "${global_match_cnt}" = "1" ]; then
+				match_id="${global_match_id}"
+			fi
+		fi
+
+		node_json="$(fss_v2_get_node_json_by_id "${node_id}" 2>/dev/null)" || continue
+		if [ -n "${match_id}" ] && fss_node_is_xray_chain_supported "${node_id}" && fss_node_is_xray_chain_supported "${match_id}"; then
+			target_ident="$(fss_get_node_identity_by_id "${match_id}" 2>/dev/null)" || target_ident=""
+			target_name="$(fss_get_node_field_plain "${match_id}" "name" 2>/dev/null)" || target_name="${raw_target}"
+			updated_json="$(printf '%s' "${node_json}" | "${jq_bin}" -c \
+				--arg dp "${match_id}" \
+				--arg ident "${target_ident}" \
+				--arg name "${target_name}" '
+				._dialer_proxy = $dp
+				| ._dialer_proxy_identity = $ident
+				| ._dialer_proxy_name = $name
+				| del(._dialer_proxy_unresolved, ._clash_dialer_proxy_raw, ._clash_dialer_proxy_kind)
+			' 2>/dev/null)" || continue
+			dbus set "fss_node_${node_id}=$(fss_b64_encode "${updated_json}")"
+			bound_cnt=$((bound_cnt + 1))
+		else
+			updated_json="$(printf '%s' "${node_json}" | "${jq_bin}" -c \
+				--arg name "${raw_target}" '
+				._dialer_proxy = ""
+				| ._dialer_proxy_identity = ""
+				| ._dialer_proxy_name = $name
+				| ._dialer_proxy_unresolved = "1"
+				| del(._clash_dialer_proxy_raw, ._clash_dialer_proxy_kind)
+			' 2>/dev/null)" || continue
+			dbus set "fss_node_${node_id}=$(fss_b64_encode "${updated_json}")"
+			unresolved_cnt=$((unresolved_cnt + 1))
+			if [ "${target_kind}" = "group" ]; then
+				echo_date "⚠️链式代理未绑定：节点【${src_name}】的 dialer-proxy「${raw_target}」指向多节点策略组，无法唯一映射为前置节点，已按 Fail-Closed 标记失效。"
+			elif [ -n "${match_id}" ]; then
+				echo_date "⚠️链式代理未绑定：节点【${src_name}】或前置节点「${raw_target}」不是 Xray 原生支持协议，已按 Fail-Closed 标记失效。"
+			else
+				echo_date "⚠️链式代理未绑定：节点【${src_name}】的 dialer-proxy「${raw_target}」未找到唯一匹配前置节点，已按 Fail-Closed 标记失效。"
+			fi
+		fi
+	done < "${index_file}"
+	rm -f "${index_file}" >/dev/null 2>&1
+
+	if [ "${bound_cnt}" -gt 0 ] || [ "${unresolved_cnt}" -gt 0 ]; then
+		echo_date "🔗Clash 链式代理（dialer-proxy）解析完成：成功绑定 ${bound_cnt} 个，未解析/不兼容 ${unresolved_cnt} 个。"
+	fi
+	return 0
+}
+
+sub_reconcile_chain_dialer_references(){
+	local jq_bin=""
+	local all_ids=""
+	local node_id=""
+	local node_json=""
+	local node_name=""
+	local dialer_id=""
+	local dialer_identity=""
+	local dialer_name=""
+	local mapped_id=""
+	local mapped_identity=""
+	local mapped_name=""
+	local updated_json=""
+	local changed_cnt=0
+	local synced_cnt=0
+	local unresolved_cnt=0
+
+	[ "${SUB_STORAGE_SCHEMA}" = "2" ] || return 0
+	jq_bin="$(fss_pick_jq_bin 2>/dev/null)" || return 0
+	all_ids="$(sub_list_node_ids 2>/dev/null)" || return 0
+	while IFS= read -r node_id
+	do
+		[ -n "${node_id}" ] || continue
+		fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || continue
+		dialer_id="${FSS_NODE_DIALER_PROXY}"
+		dialer_identity="${FSS_NODE_DIALER_PROXY_IDENTITY}"
+		dialer_name="${FSS_NODE_DIALER_PROXY_NAME}"
+		[ -n "${dialer_id}${dialer_identity}" ] || continue
+
+		mapped_id="$(sub_resolve_reference_new_id "${dialer_id}" "${dialer_identity}" strict 2>/dev/null)" || mapped_id=""
+		node_json="$(fss_v2_get_node_json_by_id "${node_id}" 2>/dev/null)" || continue
+		node_name="$(fss_get_node_field_plain "${node_id}" "name" 2>/dev/null)"
+		if [ -n "${mapped_id}" ] && [ "${mapped_id}" != "${node_id}" ]; then
+			mapped_identity="$(fss_get_node_identity_by_id "${mapped_id}" 2>/dev/null)" || mapped_identity=""
+			mapped_name="$(fss_get_node_field_plain "${mapped_id}" "name" 2>/dev/null)" || mapped_name="${dialer_name}"
+			if [ "${mapped_id}" != "${dialer_id}" ] || [ "${mapped_identity}" != "${dialer_identity}" ] || [ "${mapped_name}" != "${dialer_name}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+				updated_json="$(printf '%s' "${node_json}" | "${jq_bin}" -c \
+					--arg dp "${mapped_id}" \
+					--arg ident "${mapped_identity}" \
+					--arg name "${mapped_name}" '
+					._dialer_proxy = $dp
+					| ._dialer_proxy_identity = $ident
+					| ._dialer_proxy_name = $name
+					| del(._dialer_proxy_unresolved)
+				' 2>/dev/null)" || continue
+				dbus set "fss_node_${node_id}=$(fss_b64_encode "${updated_json}")"
+				if [ "${mapped_id}" != "${dialer_id}" ]; then
+					changed_cnt=$((changed_cnt + 1))
+				else
+					synced_cnt=$((synced_cnt + 1))
+				fi
+			fi
+		else
+			updated_json="$(printf '%s' "${node_json}" | "${jq_bin}" -c \
+				--arg name "${dialer_name}" '
+				._dialer_proxy = ""
+				| ._dialer_proxy_name = $name
+				| ._dialer_proxy_unresolved = "1"
+			' 2>/dev/null)" || continue
+			dbus set "fss_node_${node_id}=$(fss_b64_encode "${updated_json}")"
+			sub_reference_notice_add \
+				"chain_dialer" \
+				"链式前置代理节点已失效" \
+				"节点【${node_name:-#${node_id}}】绑定的前置代理${dialer_name:+「${dialer_name}」}在订阅更新后已无法恢复，为避免直连暴露真实IP已拒绝生效，请重新编辑该节点选择前置代理。" \
+				"${dialer_id}" \
+				"" \
+				"missing"
+			unresolved_cnt=$((unresolved_cnt + 1))
+		fi
+	done <<-EOF
+${all_ids}
+EOF
+	if [ "${changed_cnt}" -gt 0 ] || [ "${synced_cnt}" -gt 0 ] || [ "${unresolved_cnt}" -gt 0 ]; then
+		echo_date "🔗链式前置代理引用已同步：重映射 ${changed_cnt} 项，补全 identity ${synced_cnt} 项，失效 ${unresolved_cnt} 项。"
+	fi
 	return 0
 }
 
@@ -4840,6 +5389,7 @@ json2skipd(){
 			SUB_FAST_APPEND_USED=1
 			SUB_FAST_APPEND=0
 			SUB_FAST_APPEND_REUSE=1
+			sub_bind_clash_dialer_proxies_in_schema2
 			if [ -z "$(fss_get_current_node_id)" ];then
 				local first_id=$(sub_list_node_ids | sed -n '1p')
 				[ -n "${first_id}" ] && fss_set_current_node_id "${first_id}"
@@ -4850,6 +5400,7 @@ json2skipd(){
 			return 0
 		fi
 		sub_write_nodes_schema2 "${DIR}/${file_name}.txt" || return 1
+		sub_bind_clash_dialer_proxies_in_schema2
 		if [ "${SUB_REWRITE_ALL}" = "1" ];then
 			sub_restore_active_nodes_after_rewrite "${DIR}/${file_name}.txt"
 			SUB_REWRITE_ALL=0

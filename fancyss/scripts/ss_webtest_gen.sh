@@ -345,11 +345,17 @@ wt_wrap_user_outbound_json() {
 	local target_addr="$2"
 	local out_file="$3"
 	local tag_name="$4"
+	local extra_file=""
 
 	[ -n "${json_file}" ] || return 1
 	[ -f "${json_file}" ] || return 1
 	[ -n "${out_file}" ] || return 1
 	[ -n "${tag_name}" ] || tag_name="proxy"
+	extra_file="${out_file%_outbounds.json}_extra_outbounds.json"
+	if type fss_xray_json_extract_namespaced_outbounds >/dev/null 2>&1; then
+		fss_xray_json_extract_namespaced_outbounds "${json_file}" "${tag_name}" "${out_file}" "${extra_file}" "" "${target_addr}"
+		return $?
+	fi
 	run jq --arg addr "${target_addr}" --arg tag "${tag_name}" '
 		def patch_addr:
 			(.outbound // (.outbounds[0] // {})) as $ob
@@ -391,6 +397,54 @@ wt_wrap_user_outbound_json() {
 			empty
 		end
 	' "${json_file}" > "${out_file}" 2>/dev/null
+}
+
+wt_apply_chain_dialer_to_outbound() {
+	local nu="$1"
+	local out_file="$2"
+	local extra_file=""
+	local hops=""
+	local first_hop=""
+	local tmp_extra=""
+
+	[ -n "${nu}" ] && [ -s "${out_file}" ] || return 0
+	type fss_node_get_dialer_proxy_meta >/dev/null 2>&1 || return 0
+	fss_node_get_dialer_proxy_meta "${nu}" >/dev/null 2>&1 || return 0
+	if [ -z "${FSS_NODE_DIALER_PROXY}" ] && [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" != "1" ]; then
+		return 0
+	fi
+	extra_file="${out_file%_outbounds.json}_extra_outbounds.json"
+	if ! hops="$(fss_chain_resolve_node_hops "${nu}" 2>/dev/null)"; then
+		rm -f "${out_file}" "${extra_file}" >/dev/null 2>&1
+		return 1
+	fi
+	first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
+	[ -n "${first_hop}" ] || return 0
+	if [ -s "${extra_file}" ]; then
+		tmp_extra="${extra_file}.dp.$$"
+		if run jq --arg dp "proxy${first_hop}" '
+			map(
+				if ((.protocol // "") == "freedom" or (.protocol // "") == "blackhole" or (.protocol // "") == "dns") then
+					.
+				elif ((.streamSettings.sockopt.dialerProxy // "") != "" or (.proxySettings.tag // "") != "") then
+					.
+				else
+					.streamSettings = ((.streamSettings // {}) | if type == "object" then . else {} end)
+					| .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | if type == "object" then . else {} end) + {"dialerProxy": $dp})
+				end
+			)
+		' "${extra_file}" > "${tmp_extra}" 2>/dev/null; then
+			mv -f "${tmp_extra}" "${extra_file}"
+		else
+			rm -f "${tmp_extra}" >/dev/null 2>&1
+			return 1
+		fi
+	fi
+	fss_xray_inject_dialer_proxy_to_outbound_file "${out_file}" "proxy${first_hop}" || {
+		rm -f "${out_file}" "${extra_file}" >/dev/null 2>&1
+		return 1
+	}
+	return 0
 }
 
 wt_get_server_addr() {
@@ -542,6 +596,7 @@ wt_gen_ss_outbound() {
 	if [ "${LINUX_VER}" == "26" ]; then
 		sed -i '/tcpFastOpen/d' "${out_file}" 2>/dev/null
 	fi
+	wt_apply_chain_dialer_to_outbound "${nu}" "${out_file}" || return 1
 }
 
 wt_gen_vmess_outbound() {
@@ -739,8 +794,9 @@ wt_gen_vmess_outbound() {
 		$(fss_get_node_server_host_port "${nu}")
 		EOF
 		user_host_addr=$(wt_get_server_addr "${user_host}")
-		wt_wrap_user_outbound_json "${TMP2}/v2ray_user_${nu}.json" "${user_host_addr}" "${out_file}" "proxy${nu}"
+		wt_wrap_user_outbound_json "${TMP2}/v2ray_user_${nu}.json" "${user_host_addr}" "${out_file}" "proxy${nu}" || return 1
 	fi
+	wt_apply_chain_dialer_to_outbound "${nu}" "${out_file}" || return 1
 }
 
 wt_gen_vless_outbound() {
@@ -998,8 +1054,9 @@ ${xray_user_json}
 		$(fss_get_node_server_host_port "${nu}")
 		EOF
 		user_host_addr=$(wt_get_server_addr "${user_host}")
-		wt_wrap_user_outbound_json "${TMP2}/xray_user_${nu}.json" "${user_host_addr}" "${out_file}" "proxy${nu}"
+		wt_wrap_user_outbound_json "${TMP2}/xray_user_${nu}.json" "${user_host_addr}" "${out_file}" "proxy${nu}" || return 1
 	fi
+	wt_apply_chain_dialer_to_outbound "${nu}" "${out_file}" || return 1
 }
 
 wt_gen_trojan_outbound() {
@@ -1060,6 +1117,7 @@ wt_gen_trojan_outbound() {
 	if [ "${LINUX_VER}" == "26" ]; then
 		sed -i '/tcpFastOpen/d' "${out_file}" 2>/dev/null
 	fi
+	wt_apply_chain_dialer_to_outbound "${nu}" "${out_file}" || return 1
 }
 
 wt_gen_hy2_outbound() {
@@ -1131,6 +1189,7 @@ wt_gen_hy2_outbound() {
 	if [ "${LINUX_VER}" == "26" ]; then
 		sed -i '/tcpFastOpen/d' "${out_file}" 2>/dev/null
 	fi
+	wt_apply_chain_dialer_to_outbound "${nu}" "${out_file}" || return 1
 }
 
 wt_gen_anytls_outbound() {

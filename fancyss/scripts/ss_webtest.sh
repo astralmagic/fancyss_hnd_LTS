@@ -987,10 +987,111 @@ wt_extract_single_outbound_object() {
 	[ -s "${out_file}" ]
 }
 
+wt_emit_extra_outbounds_json_items() {
+	local extra_file="$1"
+	local jq_bin=""
+	local line=""
+
+	[ -s "${extra_file}" ] || return 0
+	jq_bin="$(fss_pick_jq_bin 2>/dev/null)" || jq_bin="jq"
+	while IFS= read -r line
+	do
+		[ -n "${line}" ] || continue
+		echo ','
+		printf '%s\n' "${line}"
+	done <<-EOF
+$("${jq_bin}" -c '.[]?' "${extra_file}" 2>/dev/null)
+EOF
+}
+
+wt_postprocess_chain_cache_node() {
+	local node_id="$1"
+	local cache_out="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_outbounds.json"
+	local cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
+	local hops=""
+	local first_hop=""
+	local dp_tag=""
+	local node_type=""
+	local raw_json=""
+	local raw_file=""
+
+	[ -n "${node_id}" ] || return 0
+	type fss_node_needs_chain_processing >/dev/null 2>&1 || return 0
+	if ! fss_node_needs_chain_processing "${node_id}"; then
+		return 0
+	fi
+	dp_tag=""
+	fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 1
+	if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+		if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
+			rm -f "${cache_out}" "${cache_extra}" >/dev/null 2>&1
+			return 1
+		fi
+		first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
+		[ -n "${first_hop}" ] && dp_tag="proxy${first_hop}"
+	fi
+	if fss_node_has_custom_multi_outbounds "${node_id}"; then
+		node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || return 1
+		if [ "${node_type}" = "3" ]; then
+			raw_json="$(fss_get_node_field_plain "${node_id}" "v2ray_json" 2>/dev/null)" || return 1
+		else
+			raw_json="$(fss_get_node_field_plain "${node_id}" "xray_json" 2>/dev/null)" || return 1
+		fi
+		raw_file="${TMP2:-/tmp}/wt_chain_raw_${node_id}.$$.json"
+		printf '%s' "${raw_json}" > "${raw_file}" || return 1
+		if ! fss_xray_json_extract_namespaced_outbounds "${raw_file}" "proxy${node_id}" "${cache_out}" "${cache_extra}" "${dp_tag}" ""; then
+			rm -f "${raw_file}" "${cache_out}" "${cache_extra}" >/dev/null 2>&1
+			return 1
+		fi
+		rm -f "${raw_file}" >/dev/null 2>&1
+	elif [ -n "${dp_tag}" ]; then
+		[ -s "${cache_out}" ] || return 1
+		if ! fss_xray_inject_dialer_proxy_to_outbound_file "${cache_out}" "${dp_tag}"; then
+			rm -f "${cache_out}" "${cache_extra}" >/dev/null 2>&1
+			return 1
+		fi
+	fi
+	return 0
+}
+
+wt_postprocess_chain_cache_all() {
+	local ids_file="${TMP2:-/tmp}/wt_chain_all_ids.$$"
+	local node_id=""
+	local touched="0"
+
+	type fss_node_needs_chain_processing >/dev/null 2>&1 || return 0
+	[ -d "${FSS_WEBTEST_CACHE_NODE_DIR}" ] || return 0
+	find "${FSS_WEBTEST_CACHE_NODE_DIR}" -maxdepth 1 -name '*_outbounds.json' 2>/dev/null | sed -n 's#^.*/\([0-9][0-9]*\)_outbounds\.json$#\1#p' > "${ids_file}"
+	[ -s "${ids_file}" ] || {
+		rm -f "${ids_file}" >/dev/null 2>&1
+		return 0
+	}
+	while IFS= read -r node_id
+	do
+		[ -n "${node_id}" ] || continue
+		if fss_node_needs_chain_processing "${node_id}"; then
+			wt_postprocess_chain_cache_node "${node_id}" >/dev/null 2>&1 || true
+			touched="1"
+		fi
+	done < "${ids_file}"
+	if [ "${touched}" = "1" ]; then
+		wt_webtest_cache_write_all_outbounds "${ids_file}" >/dev/null 2>&1 || true
+	fi
+	rm -f "${ids_file}" >/dev/null 2>&1
+	return 0
+}
+
 wt_build_group_outbounds_json() {
 	local list_file="$1"
 	local out_file="$2"
 	local cache_out=""
+	local cache_extra=""
+	local node_id=""
+	local hops=""
+	local hop_id=""
+	local hop_out=""
+	local hop_extra=""
+	local emitted=" "
 	local first="1"
 
 	[ -s "${list_file}" ] || return 1
@@ -1000,12 +1101,42 @@ wt_build_group_outbounds_json() {
 		while IFS= read -r cache_out
 		do
 			[ -s "${cache_out}" ] || continue
+			node_id="$(basename "${cache_out}" | sed -n 's/^\([0-9][0-9]*\)_outbounds\.json$/\1/p')"
+			if [ -n "${node_id}" ]; then
+				case "${emitted}" in
+				*" ${node_id} "*) continue ;;
+				esac
+				emitted="${emitted}${node_id} "
+			fi
 			if [ "${first}" = "1" ]; then
 				first="0"
 			else
 				echo ','
 			fi
 			cat "${cache_out}"
+			cache_extra="${cache_out%_outbounds.json}_extra_outbounds.json"
+			wt_emit_extra_outbounds_json_items "${cache_extra}"
+
+			if [ -n "${node_id}" ] && type fss_chain_resolve_node_hops >/dev/null 2>&1; then
+				hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)" || hops=""
+				while IFS= read -r hop_id
+				do
+					[ -n "${hop_id}" ] || continue
+					case "${emitted}" in
+					*" ${hop_id} "*) continue ;;
+					esac
+					hop_out="$(dirname "${cache_out}")/${hop_id}_outbounds.json"
+					[ -s "${hop_out}" ] || hop_out="${FSS_WEBTEST_CACHE_NODE_DIR}/${hop_id}_outbounds.json"
+					[ -s "${hop_out}" ] || continue
+					emitted="${emitted}${hop_id} "
+					echo ','
+					cat "${hop_out}"
+					hop_extra="${hop_out%_outbounds.json}_extra_outbounds.json"
+					wt_emit_extra_outbounds_json_items "${hop_extra}"
+				done <<-EOF
+${hops}
+EOF
+			fi
 		done < "${list_file}"
 		echo '  ]'
 		echo '}'
@@ -1018,6 +1149,7 @@ wt_webtest_cache_write_all_outbounds() {
 	local tmp_file="${FSS_WEBTEST_CACHE_AGG_OUTBOUNDS_FILE}.tmp.$$"
 	local node_id=""
 	local cache_out=""
+	local cache_extra=""
 	local first="1"
 
 	[ -f "${ids_file}" ] || return 1
@@ -1036,6 +1168,8 @@ wt_webtest_cache_write_all_outbounds() {
 				echo ','
 			fi
 			cat "${cache_out}"
+			cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
+			wt_emit_extra_outbounds_json_items "${cache_extra}"
 		done < "${ids_file}"
 		echo '  ]'
 		echo '}'
@@ -2702,15 +2836,18 @@ wt_ensure_webtest_cache_ready() {
 
 	if [ "$(fss_detect_storage_schema)" = "2" ]; then
 		if wt_try_node_tool_webtest_cache_all; then
+			wt_postprocess_chain_cache_all
 			return 0
 		fi
 	fi
 	wt_build_nodes_index || return 1
 	wt_collect_xray_like_ids_file "${ids_file}" || return 1
 	if wt_webtest_cache_is_globally_fresh "${ids_file}"; then
+		wt_postprocess_chain_cache_all
 		return 0
 	fi
 	if wt_try_node_tool_webtest_cache "${ids_file}"; then
+		wt_postprocess_chain_cache_all
 		return 0
 	fi
 	wt_webtest_cache_lock_acquire || return 1

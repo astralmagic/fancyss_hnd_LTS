@@ -196,6 +196,13 @@ fss_base_load_current_node_env() {
 		done
 	fi
 	fss_export_current_node_env "${cur_node}" ${base_1} ${base_2} || return 1
+	unset ss_basic_dialer_proxy ss_basic_dialer_proxy_identity ss_basic_dialer_proxy_name ss_basic_dialer_proxy_unresolved
+	if type fss_node_get_dialer_proxy_meta >/dev/null 2>&1 && fss_node_get_dialer_proxy_meta "${cur_node}" >/dev/null 2>&1; then
+		export ss_basic_dialer_proxy="${FSS_NODE_DIALER_PROXY}"
+		export ss_basic_dialer_proxy_identity="${FSS_NODE_DIALER_PROXY_IDENTITY}"
+		export ss_basic_dialer_proxy_name="${FSS_NODE_DIALER_PROXY_NAME}"
+		export ss_basic_dialer_proxy_unresolved="${FSS_NODE_DIALER_PROXY_UNRESOLVED}"
+	fi
 	ssconf_basic_node=${cur_node}
 	export ss_basic_mode="${FSS_GLOBAL_BASIC_MODE}"
 	if [ "$(fss_detect_storage_schema)" = "2" ];then

@@ -202,25 +202,54 @@ hot_append_outbound_to_runtime_conf() {
 hot_ensure_targets_loaded() {
 	local line tag target_id domain_files ip_files domain_rules ip_rules place
 	local missing_ids_file="${HOT_STATE_DIR}/missing_ids.$$"
+	local unique_ids_file="${HOT_STATE_DIR}/unique_ids.$$"
 	local added_tags=""
 	local added_tag=""
 	local node_id=""
 	local outbound_file=""
+	local extra_file=""
+	local hops=""
+	local rev_hops=""
+	local hop_id=""
+	local extra_idx=0
+	local extra_item=""
+	local extra_tmp=""
+	local extra_tag=""
 
 	[ -s "${HOT_NEXT_FILE}" ] || return 0
 	: > "${missing_ids_file}" || return 1
 	while IFS='|' read -r tag target_id domain_files ip_files domain_rules ip_rules place
 	do
 		[ -n "${target_id}" ] || continue
-		if hot_target_loaded "${target_id}"; then
+		if fss_shunt_target_is_direct "${target_id}" || fss_shunt_target_is_reject "${target_id}"; then
+			if ! hot_target_loaded "${target_id}"; then
+				hot_log "基础出站 ${target_id} 未加载到运行中的 xray，需冷启动完整重建。"
+				rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+				return 1
+			fi
 			continue
 		fi
-		if fss_shunt_target_is_direct "${target_id}" || fss_shunt_target_is_reject "${target_id}"; then
-			hot_log "基础出站 ${target_id} 未加载到运行中的 xray，需冷启动完整重建。"
-			rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
-			return 1
+		if type fss_chain_resolve_node_hops >/dev/null 2>&1; then
+			if ! hops="$(fss_chain_resolve_node_hops "${target_id}" 2>/dev/null)"; then
+				hot_log "❌节点 ${target_id} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
+				rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+				return 1
+			fi
+		else
+			hops="${target_id}"
 		fi
-		printf '%s\n' "${target_id}" >> "${missing_ids_file}"
+		# Emit dependencies from outermost dialer hop to target node
+		rev_hops="$(printf '%s\n' "${hops}" | awk '{lines[NR]=$0} END {for (i=NR; i>=1; i--) if (lines[i] != "") print lines[i]}')"
+		while IFS= read -r hop_id
+		do
+			[ -n "${hop_id}" ] || continue
+			if hot_target_loaded "${hop_id}"; then
+				continue
+			fi
+			printf '%s\n' "${hop_id}" >> "${missing_ids_file}"
+		done <<-EOF
+${rev_hops}
+EOF
 	done < "${HOT_NEXT_FILE}"
 
 	if [ ! -s "${missing_ids_file}" ]; then
@@ -228,7 +257,8 @@ hot_ensure_targets_loaded() {
 		return 0
 	fi
 
-	sort -u "${missing_ids_file}" -o "${missing_ids_file}" 2>/dev/null || true
+	# Deduplicate while preserving topological order (outermost hop first)
+	awk '!seen[$0]++' "${missing_ids_file}" > "${unique_ids_file}" && mv -f "${unique_ids_file}" "${missing_ids_file}"
 	hot_log "检测到未加载的新分流节点，尝试通过 xray api ado 动态注入出站..."
 	if ! fss_shunt_try_prepare_webtest_outbounds "${missing_ids_file}"; then
 		hot_log "生成新分流节点出站配置失败，回退冷启动完整重建。"
@@ -240,6 +270,7 @@ hot_ensure_targets_loaded() {
 	do
 		[ -n "${node_id}" ] || continue
 		outbound_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
+		extra_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
 		if [ ! -s "${outbound_file}" ]; then
 			hot_log "节点 ${node_id} 出站配置缺失，回退冷启动完整重建。"
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
@@ -251,6 +282,41 @@ hot_ensure_targets_loaded() {
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
 			rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
 			return 1
+		fi
+		if [ -s "${extra_file}" ]; then
+			extra_idx=0
+			while IFS= read -r extra_item
+			do
+				[ -n "${extra_item}" ] || continue
+				extra_idx=$((extra_idx + 1))
+				extra_tmp="${HOT_STATE_DIR}/.extra_${node_id}_${extra_idx}.$$.json"
+				printf '%s\n' "${extra_item}" > "${extra_tmp}" || {
+					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
+					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					return 1
+				}
+				extra_tag="$(run jq -r '.tag // empty' "${extra_tmp}" 2>/dev/null)"
+				if ! hot_bypass_new_outbound_server "${extra_tmp}"; then
+					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
+					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					return 1
+				fi
+				if ! hot_add_outbound_from_file "${node_id}_c${extra_idx}" "${extra_tmp}"; then
+					hot_log "动态注入自定义前置出站 ${extra_tag:-#${extra_idx}} 失败，回滚本次新增出站。"
+					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
+					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					return 1
+				fi
+				[ -n "${extra_tag}" ] && added_tags="${added_tags} ${extra_tag}"
+				if ! hot_append_outbound_to_runtime_conf "${extra_tmp}"; then
+					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
+					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					return 1
+				fi
+				rm -f "${extra_tmp}" >/dev/null 2>&1 || true
+			done <<-EOF
+$(run jq -c '.[]?' "${extra_file}" 2>/dev/null)
+EOF
 		fi
 		if ! hot_bypass_new_outbound_server "${outbound_file}"; then
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
