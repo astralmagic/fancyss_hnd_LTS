@@ -5161,6 +5161,7 @@ EOF
 fss_xray_inject_dialer_proxy_to_outbound_file() {
 	local out_file="$1"
 	local dialer_tag="$2"
+	local overwrite="${3:-0}"
 	local jq_bin=""
 	local tmp_file=""
 
@@ -5168,9 +5169,14 @@ fss_xray_inject_dialer_proxy_to_outbound_file() {
 	[ -n "${dialer_tag}" ] || return 0
 	jq_bin="$(fss_pick_jq_bin)" || return 1
 	tmp_file="${out_file}.dp.$$"
-	if ! "${jq_bin}" --arg dp "${dialer_tag}" '
+	if ! "${jq_bin}" --arg dp "${dialer_tag}" --arg ow "${overwrite}" '
 		if type == "object" then
-			if ((.streamSettings.sockopt.dialerProxy // "") == "") and ((.proxySettings.tag // "") == "") and ((.protocol // "") != "freedom") and ((.protocol // "") != "blackhole") and ((.protocol // "") != "dns") then
+			(.streamSettings.sockopt.dialerProxy // "") as $cur_dp
+			| if ((.proxySettings.tag // "") == "")
+				and ((.protocol // "") != "freedom")
+				and ((.protocol // "") != "blackhole")
+				and ((.protocol // "") != "dns")
+				and ($cur_dp == "" or $ow == "1" or ($cur_dp | test("^proxy[0-9]+$"))) then
 				.streamSettings = ((.streamSettings // {}) | if type == "object" then . else {} end)
 				| .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | if type == "object" then . else {} end) + {"dialerProxy": $dp})
 			else
@@ -5184,6 +5190,30 @@ fss_xray_inject_dialer_proxy_to_outbound_file() {
 		return 1
 	fi
 	mv -f "${tmp_file}" "${out_file}"
+}
+
+fss_xray_clear_external_dialer_proxy_from_outbound_file() {
+	local out_file="$1"
+	local jq_bin=""
+	local tmp_file=""
+
+	[ -s "${out_file}" ] || return 2
+	jq_bin="$(fss_pick_jq_bin)" || return 1
+	if ! "${jq_bin}" -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+$")' "${out_file}" >/dev/null 2>&1; then
+		return 2
+	fi
+	tmp_file="${out_file}.clrdp.$$"
+	if ! "${jq_bin}" '
+		del(.streamSettings.sockopt.dialerProxy)
+		| if (.streamSettings.sockopt | type) == "object" and ((.streamSettings.sockopt | length) == 0) then
+			del(.streamSettings.sockopt)
+		  else . end
+	' "${out_file}" > "${tmp_file}" 2>/dev/null; then
+		rm -f "${tmp_file}" >/dev/null 2>&1
+		return 1
+	fi
+	mv -f "${tmp_file}" "${out_file}"
+	return 0
 }
 
 fss_xray_json_extract_namespaced_outbounds() {

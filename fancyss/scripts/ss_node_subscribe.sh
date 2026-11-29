@@ -1629,9 +1629,16 @@ sub_try_parse_uri_lines_with_tool(){
 	EOF
 
 	[ "${SUB_TOOL_NODE_LOG}" = "1" ] && subtool_log_level="verbose"
-	rm -f "${tmp_output}" "${filtered_output}" "${subtool_log_file}" >/dev/null 2>&1
+	local effective_input="${input_file}"
+	local normalized_input="${output_file}.clash_norm.$$"
+	rm -f "${tmp_output}" "${filtered_output}" "${subtool_log_file}" "${normalized_input}" >/dev/null 2>&1
+	if sub_normalize_clash_yaml_bare_dash_items "${input_file}" "${normalized_input}" 2>/dev/null; then
+		effective_input="${normalized_input}"
+	else
+		rm -f "${normalized_input}" >/dev/null 2>&1
+	fi
 	set -- parse-uri-lines \
-		--input "${input_file}" \
+		--input "${effective_input}" \
 		--output "${tmp_output}" \
 		--format fancyss \
 		--mode "${SUB_MODE}" \
@@ -1662,7 +1669,7 @@ sub_try_parse_uri_lines_with_tool(){
 	[ -n "${effective_hy2_up}" ] && set -- "$@" --hy2-up "${effective_hy2_up}"
 	[ -n "${effective_hy2_dl}" ] && set -- "$@" --hy2-dl "${effective_hy2_dl}"
 	"${sub_tool}" "$@" >/dev/null 2>&1 || {
-		rm -f "${tmp_output}" "${filtered_output}" "${subtool_log_file}" "${diff_output_file}" "${diff_summary_file}" "${summary_output_file}" >/dev/null 2>&1
+		rm -f "${tmp_output}" "${filtered_output}" "${subtool_log_file}" "${diff_output_file}" "${diff_summary_file}" "${summary_output_file}" "${normalized_input}" >/dev/null 2>&1
 		return 1
 	}
 
@@ -1670,7 +1677,7 @@ sub_try_parse_uri_lines_with_tool(){
 		mv -f "${tmp_output}" "${output_file}"
 	else
 		sub_filter_fancyss_jsonl_file "${tmp_output}" "${filtered_output}" || {
-			rm -f "${tmp_output}" "${filtered_output}" "${subtool_log_file}" "${diff_output_file}" "${diff_summary_file}" "${summary_output_file}" >/dev/null 2>&1
+			rm -f "${tmp_output}" "${filtered_output}" "${subtool_log_file}" "${diff_output_file}" "${diff_summary_file}" "${summary_output_file}" "${normalized_input}" >/dev/null 2>&1
 			return 1
 		}
 		mv -f "${filtered_output}" "${output_file}"
@@ -1678,7 +1685,8 @@ sub_try_parse_uri_lines_with_tool(){
 	fi
 	rm -f "${subtool_log_file}" >/dev/null 2>&1
 	if [ -s "${output_file}" ];then
-		sub_annotate_parsed_nodes_with_clash_dialer "${input_file}" "${output_file}" >/dev/null 2>&1 || true
+		sub_annotate_parsed_nodes_with_clash_dialer "${effective_input}" "${output_file}" >/dev/null 2>&1 || true
+		rm -f "${normalized_input}" >/dev/null 2>&1
 		local kept_total=0
 		kept_total=$(wc -l < "${output_file}" 2>/dev/null | tr -d ' ')
 		[ -n "${kept_total}" ] || kept_total=0
@@ -1695,6 +1703,7 @@ sub_try_parse_uri_lines_with_tool(){
 			SUB_TOOL_PARSE_SUMMARY_FILE_CURRENT="${summary_output_file}"
 		fi
 	else
+		rm -f "${normalized_input}" >/dev/null 2>&1
 		rm -f "${diff_output_file}" >/dev/null 2>&1
 		rm -f "${diff_summary_file}" >/dev/null 2>&1
 		rm -f "${summary_output_file}" >/dev/null 2>&1
@@ -3940,6 +3949,78 @@ sub_apply_shunt_reference_rewrite(){
 	return 0
 }
 
+sub_normalize_clash_yaml_bare_dash_items(){
+	local yaml_file="$1"
+	local out_file="$2"
+
+	[ -f "${yaml_file}" ] && [ -n "${out_file}" ] || return 1
+	grep -Eq '^[[:space:]]*proxies[[:space:]]*:' "${yaml_file}" 2>/dev/null || return 1
+	grep -Eq '^[[:space:]]*-[[:space:]]*(#.*)?$' "${yaml_file}" 2>/dev/null || return 1
+
+	awk '
+		function trim(s) {
+			sub(/^[ \t\r\n]+/, "", s)
+			sub(/[ \t\r\n]+$/, "", s)
+			return s
+		}
+		function line_indent(line) {
+			match(line, /^[ ]*/)
+			return RLENGTH
+		}
+		BEGIN {
+			in_proxies = 0
+			pending_dash = 0
+			dash_indent = -1
+			dash_raw = ""
+			dash_prefix = ""
+			changed = 0
+		}
+		{
+			raw = $0
+			sub(/\r$/, "", raw)
+			tr = trim(raw)
+			ind = line_indent(raw)
+
+			if (pending_dash) {
+				if (tr == "" || substr(tr, 1, 1) == "#") {
+					print raw
+					next
+				}
+				if (ind > dash_indent && !(tr ~ /^-[ \t]/ || tr == "-")) {
+					print dash_prefix "- " tr
+					pending_dash = 0
+					changed = 1
+					next
+				}
+				print dash_raw
+				pending_dash = 0
+			}
+
+			if (ind == 0 && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
+				in_proxies = (tr ~ /^proxies[ \t]*:/) ? 1 : 0
+				print raw
+				next
+			}
+
+			if (in_proxies && (tr == "-" || tr ~ /^-[ \t]+#/)) {
+				pending_dash = 1
+				dash_indent = ind
+				dash_raw = raw
+				dash_prefix = substr(raw, 1, ind)
+				next
+			}
+
+			print raw
+		}
+		END {
+			if (pending_dash) {
+				print dash_raw
+			}
+			exit(changed ? 0 : 1)
+		}
+	' "${yaml_file}" > "${out_file}" 2>/dev/null
+}
+
 sub_extract_clash_dialer_proxy_map(){
 	local yaml_file="$1"
 	local out_tsv="$2"
@@ -3953,6 +4034,40 @@ sub_extract_clash_dialer_proxy_map(){
 		function trim(s) {
 			sub(/^[ \t\r\n]+/, "", s)
 			sub(/[ \t\r\n]+$/, "", s)
+			return s
+		}
+		function strip_yaml_comment(s,    i, len, ch, prev, in_sq, in_dq) {
+			in_sq = 0; in_dq = 0
+			len = length(s)
+			for (i = 1; i <= len; i++) {
+				ch = substr(s, i, 1)
+				if (in_dq) {
+					if (ch == "\\" && i < len) {
+						i++
+					} else if (ch == "\"") {
+						in_dq = 0
+					}
+					continue
+				}
+				if (in_sq) {
+					if (ch == "\x27") {
+						if (i < len && substr(s, i + 1, 1) == "\x27") {
+							i++
+						} else {
+							in_sq = 0
+						}
+					}
+					continue
+				}
+				if (ch == "\"") { in_dq = 1; continue }
+				if (ch == "\x27") { in_sq = 1; continue }
+				if (ch == "#") {
+					prev = (i > 1) ? substr(s, i - 1, 1) : ""
+					if (i == 1 || prev == " " || prev == "\t") {
+						return substr(s, 1, i - 1)
+					}
+				}
+			}
 			return s
 		}
 		function unquote(s, c1, c2) {
@@ -3972,8 +4087,6 @@ sub_extract_clash_dialer_proxy_map(){
 					return s
 				}
 			}
-			# strip inline yaml comment for unquoted values
-			sub(/[ \t]+#.*$/, "", s)
 			return trim(s)
 		}
 		function line_indent(line, m) {
@@ -4089,8 +4202,8 @@ sub_extract_clash_dialer_proxy_map(){
 		{
 			sub(/\r$/, "", $0)
 			raw = $0
-			tr = trim(raw)
-			if (tr == "" || substr(tr, 1, 1) == "#") next
+			tr = trim(strip_yaml_comment(raw))
+			if (tr == "") next
 			ind = line_indent(raw)
 
 			# Top-level section switch

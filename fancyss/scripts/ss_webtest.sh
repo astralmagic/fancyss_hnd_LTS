@@ -1063,7 +1063,7 @@ wt_postprocess_chain_cache_node() {
 		rm -f "${raw_file}" >/dev/null 2>&1
 		return 0
 	elif [ -n "${dp_tag}" ]; then
-		if [ ! -s "${cache_out}" ] || ! fss_xray_inject_dialer_proxy_to_outbound_file "${cache_out}" "${dp_tag}"; then
+		if [ ! -s "${cache_out}" ] || ! fss_xray_inject_dialer_proxy_to_outbound_file "${cache_out}" "${dp_tag}" "1"; then
 			wt_purge_invalid_chain_cache_node "${node_id}"
 			return 1
 		fi
@@ -1077,6 +1077,8 @@ wt_postprocess_chain_cache_all() {
 	local removed_file="${TMP2:-/tmp}/wt_chain_removed_ids.$$"
 	local index_tmp="${FSS_WEBTEST_CACHE_INDEX_FILE}.chain.$$"
 	local node_id=""
+	local cache_out=""
+	local cache_extra=""
 	local touched="0"
 
 	type fss_chain_resolve_node_hops >/dev/null 2>&1 || return 0
@@ -1095,6 +1097,18 @@ wt_postprocess_chain_cache_all() {
 				wt_purge_invalid_chain_cache_node "${node_id}"
 				printf '%s\n' "${node_id}" >> "${removed_file}"
 				touched="1"
+				continue
+			fi
+			cache_out="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_outbounds.json"
+			cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
+			if [ -f "${cache_extra}" ]; then
+				rm -f "${cache_extra}" >/dev/null 2>&1
+				touched="1"
+			fi
+			if type fss_xray_clear_external_dialer_proxy_from_outbound_file >/dev/null 2>&1; then
+				if fss_xray_clear_external_dialer_proxy_from_outbound_file "${cache_out}" >/dev/null 2>&1; then
+					touched="1"
+				fi
 			fi
 			continue
 		fi

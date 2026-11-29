@@ -4090,6 +4090,34 @@ EOF
 	return 0
 }
 
+can_reuse_wan_xray_config() {
+	local config_file="$1"
+	local node_id="${2:-${ssconf_basic_node:-}}"
+
+	[ -n "${WAN_ACTION}" ] && [ -s "${config_file}" ] || return 1
+	[ -n "${node_id}" ] || node_id="$(fss_get_current_node_id 2>/dev/null)" || return 1
+	[ -n "${node_id}" ] || return 1
+	if type fss_node_get_dialer_proxy_meta >/dev/null 2>&1; then
+		fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 1
+		if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
+			return 1
+		fi
+	fi
+	if type fss_node_has_custom_multi_outbounds >/dev/null 2>&1 && fss_node_has_custom_multi_outbounds "${node_id}"; then
+		return 1
+	fi
+	if run jq -e '
+		(.outbounds // []) as $obs
+		| (
+			($obs | map(select((.protocol // "") != "freedom" and (.protocol // "") != "blackhole" and (.protocol // "") != "dns")) | length) > 1
+			or any($obs[]?; ((.streamSettings.sockopt.dialerProxy // "") != "") or ((.proxySettings.tag // "") != ""))
+		)
+	' "${config_file}" >/dev/null 2>&1; then
+		return 1
+	fi
+	return 0
+}
+
 apply_xray_chain_proxy_to_config() {
 	local config_file="$1"
 	local node_id="${2:-${ssconf_basic_node:-}}"
@@ -5010,7 +5038,7 @@ append_hy2_finalmask(){
 
 creat_vmess_json() {
 	if [ -z "${WEB_ACTION}" ]; then
-		if [ -n "${WAN_ACTION}" ] && [ -s "${VMESS_CONFIG_FILE}" ]; then
+		if can_reuse_wan_xray_config "${VMESS_CONFIG_FILE}" "${ssconf_basic_node}"; then
 			echo_date "检测到网络拨号/开机触发启动，不创建vmess配置文件，使用上次的配置文件！"
 			record_chain_bypass_addrs_from_config "${VMESS_CONFIG_FILE}"
 			return 0
@@ -5405,7 +5433,7 @@ creat_vmess_json() {
 creat_xray_ss_json() {
 	if [ -z "${WEB_ACTION}" ]; then
 		# 非web提交
-		if [ -n "${WAN_ACTION}" ] && [ -s "${SS_CONFIG_FILE}" ] && { [ "${ss_basic_ss_obfs}" != "tls" ] || [ -x "/koolshare/ss/start-obfs.sh" ]; }; then
+		if can_reuse_wan_xray_config "${SS_CONFIG_FILE}" "${ssconf_basic_node}" && { [ "${ss_basic_ss_obfs}" != "tls" ] || [ -x "/koolshare/ss/start-obfs.sh" ]; }; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
 			start_ss_obfs_helper
 			record_chain_bypass_addrs_from_config "${SS_CONFIG_FILE}"
@@ -5576,7 +5604,7 @@ creat_xray_ss_json() {
 
 creat_vless_json() {
 	if [ -z "${WEB_ACTION}" ]; then
-		if [ -n "${WAN_ACTION}" ] && [ -s "${VLESS_CONFIG_FILE}" ]; then
+		if can_reuse_wan_xray_config "${VLESS_CONFIG_FILE}" "${ssconf_basic_node}"; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
 			record_chain_bypass_addrs_from_config "${VLESS_CONFIG_FILE}"
 			return 0
@@ -6103,7 +6131,7 @@ start_xray() {
 creat_trojan_json(){
 	# do not create json file on start
 	if [ -z "${WEB_ACTION}" ]; then
-		if [ -n "${WAN_ACTION}" ] && [ -s "${TROJAN_CONFIG_FILE}" ]; then
+		if can_reuse_wan_xray_config "${TROJAN_CONFIG_FILE}" "${ssconf_basic_node}"; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
 			record_chain_bypass_addrs_from_config "${TROJAN_CONFIG_FILE}"
 			return 0
@@ -6240,7 +6268,7 @@ start_trojan(){
 creat_hy2_json(){
 	# do not create json file on start
 	if [ -z "${WEB_ACTION}" ]; then
-		if [ -n "${WAN_ACTION}" ] && [ -s "${HY2_CONFIG_FILE}" ]; then
+		if can_reuse_wan_xray_config "${HY2_CONFIG_FILE}" "${ssconf_basic_node}"; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
 			record_chain_bypass_addrs_from_config "${HY2_CONFIG_FILE}"
 			return 0

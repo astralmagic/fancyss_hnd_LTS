@@ -939,39 +939,208 @@ test "$(cat "$DIR/marked_failed")" = 1
 test "$(awk -F '|' '{{print $1}}' "$DIR/materialized.txt")" = 2
 """)
 
-    def test_wan_action_config_reuse_still_bypasses_chain_hop_ips(self):
+    def test_wan_action_rebuilds_when_chain_changed_and_only_reuses_plain_single_hop(self):
         cfg = self.work / "vless.json"
-        original = json.dumps({
+        single_hop_cfg = json.dumps({
+            "outbounds": [
+                {"tag": "proxy1", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.10", "port": 443}]}},
+            ]
+        })
+        chained_cfg = json.dumps({
             "outbounds": [
                 {"tag": "proxy1", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.10", "port": 443}]}, "streamSettings": {"sockopt": {"dialerProxy": "proxy2"}}},
                 {"tag": "proxy2", "protocol": "trojan", "settings": {"servers": [{"address": "198.51.100.77", "port": 443}]}},
             ]
         })
-        cfg.write_text(original)
         ipset_log = self.work / "ipset.log"
-        self.run_shell({}, [(SSCONFIG_PATH, [
+        out_dir = self.work / "outbounds"
+        out_dir.mkdir()
+        (out_dir / "2_outbounds.json").write_text(json.dumps({
+            "tag": "proxy2",
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": "198.51.100.77", "port": 443, "password": "pw"}]},
+        }))
+
+        # Case 1 (P1 repro): old config is single-hop, node #1 now chains 1 -> 2 -> must NOT reuse; must rebuild with dialerProxy & bypass both IPs
+        cfg.write_text(single_hop_cfg)
+        nodes_chained = {
+            "1": {"type": "4", "name": "Exit", "server": "203.0.113.10", "port": "443", "_dialer_proxy": "2"},
+            "2": {"type": "5", "name": "Relay", "server": "198.51.100.77", "port": "443"},
+        }
+        self.run_shell(nodes_chained, [(SSCONFIG_PATH, [
             "record_chain_bypass_host_or_ip",
             "record_chain_bypass_addrs_from_config",
+            "can_reuse_wan_xray_config",
+            "apply_xray_chain_proxy_to_config",
             "creat_vless_json",
         ])], f"""
 WEB_ACTION=""
 WAN_ACTION="1"
+ssconf_basic_node=1
+ss_basic_xray_use_json=0
+ss_basic_server="203.0.113.10"
+ss_basic_port="443"
+ss_basic_xray_uuid="11111111-1111-1111-1111-111111111111"
+ss_basic_xray_prot="vless"
+ss_basic_xray_encryption="none"
+ss_basic_xray_network="tcp"
+ss_basic_xray_network_security="none"
+ss_basic_tfo=0
+VLESS_CONFIG_TEMP="{self.work}/vless.tmp.json"
 VLESS_CONFIG_FILE="{cfg}"
+FSS_SHUNT_RUNTIME_DIR="{self.work}"
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR="{out_dir}"
 __get_type_abbr_name() {{ echo vless; }}
+gen_xray_dns_inbound() {{ :; }}
+get_value_empty() {{ printf '"%s"' "$1"; }}
+get_value_null() {{ [ -n "$1" ] && printf '"%s"' "$1" || printf 'null'; }}
+get_function_switch() {{ [ "$1" = "1" ] && printf 'true' || printf 'false'; }}
+__valid_ip() {{ return 0; }}
+fss_require_shunt_lib() {{ return 0; }}
+fss_shunt_try_prepare_webtest_outbounds() {{ return 0; }}
+append_xray_ipv6_tproxy_inbound() {{ return 0; }}
+test_xray_conf() {{ return 0; }}
+close_in_five() {{ exit 1; }}
 ipset() {{ printf '%s\\n' "$*" >> "{ipset_log}"; }}
+if can_reuse_wan_xray_config "{cfg}" 1; then exit 1; fi
 creat_vless_json
+case " ${{FSS_CHAIN_EXTRA_BYPASS_IPS}} " in
+*" 203.0.113.10 "*) ;;
+*) exit 1 ;;
+esac
 case " ${{FSS_CHAIN_EXTRA_BYPASS_IPS}} " in
 *" 198.51.100.77 "*) ;;
 *) exit 1 ;;
 esac
 """)
-        self.assertEqual(cfg.read_text(), original)
+        rebuilt = json.loads(cfg.read_text())
+        self.assertEqual(rebuilt["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"], "proxy2")
+        self.assertEqual(rebuilt["outbounds"][1]["tag"], "proxy2")
         self.assertIn("add ignlist 198.51.100.77", ipset_log.read_text())
 
-    def test_clash_yaml_bare_dash_item_and_group_cycle_handled_safely(self):
-        (self.work / "sub.yaml").write_text("""
+        # Case 2: node #1 switched back to direct, old config still has dialerProxy -> must NOT reuse
+        cfg.write_text(chained_cfg)
+        nodes_plain = {"1": {"type": "4", "name": "Exit", "server": "203.0.113.10", "port": "443"}}
+        self.run_shell(nodes_plain, [(SSCONFIG_PATH, ["can_reuse_wan_xray_config"])], f"""
+WAN_ACTION="1"
+ssconf_basic_node=1
+if can_reuse_wan_xray_config "{cfg}" 1; then exit 1; fi
+""")
+
+        # Case 3: node #1 is plain single-hop AND old config is plain single-hop -> reuse allowed
+        cfg.write_text(single_hop_cfg)
+        self.run_shell(nodes_plain, [(SSCONFIG_PATH, ["can_reuse_wan_xray_config"])], f"""
+WAN_ACTION="1"
+ssconf_basic_node=1
+can_reuse_wan_xray_config "{cfg}" 1
+""")
+
+    def test_clash_flow_mapping_with_trailing_comment_preserves_dialer_proxy(self):
+        yaml_file = self.work / "sub_comment.yaml"
+        yaml_file.write_text("""
 proxies:
-  -
+  - {name: "Relay #2", type: trojan, server: hk.example.com, port: 443, password: pw} # relay
+  - {name: "Exit #1", type: vless, server: jp.example.com, port: 443, dialer-proxy: "Relay #2"} # primary
+  - {name: "ExitGroup", type: vless, server: us.example.com, port: 443, dialer-proxy: "SingleGroup"} # via group
+proxy-groups:
+  - {name: "SingleGroup", type: select, proxies: ["Relay #2"]} # single member
+""", encoding="utf-8")
+        parsed_file = self.work / "parsed.jsonl"
+        parsed_file.write_text("\n".join([
+            json.dumps({"name": "Relay #2", "type": "5"}),
+            json.dumps({"name": "Exit #1", "type": "4"}),
+            json.dumps({"name": "ExitGroup", "type": "4"}),
+        ]) + "\n", encoding="utf-8")
+        out = self.run_shell({}, [(SUBSCRIBE_PATH, [
+            "sub_extract_clash_dialer_proxy_map",
+            "sub_annotate_parsed_nodes_with_clash_dialer",
+        ])], f"""
+sub_extract_clash_dialer_proxy_map "{yaml_file}" "$DIR/map"
+cat "$DIR/map"
+sub_annotate_parsed_nodes_with_clash_dialer "{yaml_file}" "{parsed_file}"
+""")
+        self.assertEqual(out.splitlines(), [
+            "Exit #1\tRelay #2\tproxy",
+            "ExitGroup\tRelay #2\tproxy",
+        ])
+        rows = [json.loads(line) for line in parsed_file.read_text().splitlines() if line.strip()]
+        by_name = {r["name"]: r for r in rows}
+        self.assertEqual(by_name["Exit #1"]["_clash_dialer_proxy_raw"], "Relay #2")
+        self.assertEqual(by_name["Exit #1"]["_dialer_proxy_unresolved"], "1")
+        self.assertEqual(by_name["ExitGroup"]["_clash_dialer_proxy_raw"], "Relay #2")
+
+    def test_webtest_rebinds_cached_dialer_proxy_when_upstream_changes_or_clears(self):
+        cache_nodes = self.work / "cache_nodes"
+        cache_meta = self.work / "cache_meta"
+        cache_nodes.mkdir()
+        cache_meta.mkdir()
+        # Cached proxy1 still points to old proxy2, while node #1 now chains 1 -> 3
+        (cache_nodes / "1_outbounds.json").write_text(json.dumps({
+            "tag": "proxy1",
+            "protocol": "vless",
+            "streamSettings": {"network": "tcp", "sockopt": {"tcpFastOpen": True, "dialerProxy": "proxy2"}},
+        }))
+        (cache_nodes / "3_outbounds.json").write_text(json.dumps({
+            "tag": "proxy3",
+            "protocol": "trojan",
+        }))
+        list_file = self.work / "list.txt"
+        list_file.write_text(f"{cache_nodes}/1_outbounds.json\n")
+        out_file = self.work / "01_outbounds.json"
+
+        nodes = {
+            "1": {"type": "4", "name": "Exit", "_dialer_proxy": "3"},
+            "3": {"type": "5", "name": "NewRelay"},
+        }
+        self.run_shell(nodes, [(WEBTEST_PATH, [
+            "wt_emit_extra_outbounds_json_items",
+            "wt_purge_invalid_chain_cache_node",
+            "wt_postprocess_chain_cache_node",
+            "wt_postprocess_chain_cache_all",
+            "wt_webtest_cache_write_all_outbounds",
+            "wt_build_group_outbounds_json",
+        ])], f"""
+FSS_WEBTEST_CACHE_NODE_DIR="{cache_nodes}"
+FSS_WEBTEST_CACHE_META_DIR="{cache_meta}"
+FSS_WEBTEST_CACHE_INDEX_FILE="$DIR/cache.index"
+FSS_WEBTEST_CACHE_AGG_OUTBOUNDS_FILE="$DIR/all_outbounds.json"
+wt_webtest_cache_prepare_dirs() {{ mkdir -p "$FSS_WEBTEST_CACHE_NODE_DIR" "$FSS_WEBTEST_CACHE_META_DIR"; }}
+wt_postprocess_chain_cache_all
+wt_build_group_outbounds_json "{list_file}" "{out_file}"
+""")
+        built = json.loads(out_file.read_text())
+        self.assertEqual([o["tag"] for o in built["outbounds"]], ["proxy1", "proxy3"])
+        self.assertEqual(built["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"], "proxy3")
+        self.assertTrue(built["outbounds"][0]["streamSettings"]["sockopt"]["tcpFastOpen"])
+
+        # Now clear node #1 back to direct (no dialerProxy) and rerun postprocess -> stale proxy3 must be removed
+        nodes_direct = {
+            "1": {"type": "4", "name": "Exit"},
+            "3": {"type": "5", "name": "NewRelay"},
+        }
+        self.run_shell(nodes_direct, [(WEBTEST_PATH, [
+            "wt_emit_extra_outbounds_json_items",
+            "wt_purge_invalid_chain_cache_node",
+            "wt_postprocess_chain_cache_node",
+            "wt_postprocess_chain_cache_all",
+            "wt_webtest_cache_write_all_outbounds",
+        ])], f"""
+FSS_WEBTEST_CACHE_NODE_DIR="{cache_nodes}"
+FSS_WEBTEST_CACHE_META_DIR="{cache_meta}"
+FSS_WEBTEST_CACHE_INDEX_FILE="$DIR/cache.index"
+FSS_WEBTEST_CACHE_AGG_OUTBOUNDS_FILE="$DIR/all_outbounds.json"
+wt_webtest_cache_prepare_dirs() {{ mkdir -p "$FSS_WEBTEST_CACHE_NODE_DIR" "$FSS_WEBTEST_CACHE_META_DIR"; }}
+wt_postprocess_chain_cache_all
+""")
+        cleared = json.loads((cache_nodes / "1_outbounds.json").read_text())
+        self.assertNotIn("dialerProxy", cleared.get("streamSettings", {}).get("sockopt", {}))
+        self.assertTrue(cleared["streamSettings"]["sockopt"]["tcpFastOpen"])
+
+    def test_clash_bare_dash_normalization_feeds_valid_dash_space_to_sub_tool(self):
+        yaml_file = self.work / "bare.yaml"
+        yaml_file.write_text("""
+proxies:
+  - # bare item comment
     name: "BareDashExit"
     type: vless
     server: jp.example.com
@@ -986,10 +1155,17 @@ proxy-groups:
     type: select
     proxies: [GroupA]
 """, encoding="utf-8")
-        out = self.run_shell({}, [(SUBSCRIBE_PATH, ["sub_extract_clash_dialer_proxy_map"])], """
-sub_extract_clash_dialer_proxy_map "$DIR/sub.yaml" "$DIR/map"
+        norm_file = self.work / "norm.yaml"
+        out = self.run_shell({}, [(SUBSCRIBE_PATH, [
+            "sub_normalize_clash_yaml_bare_dash_items",
+            "sub_extract_clash_dialer_proxy_map",
+        ])], f"""
+sub_normalize_clash_yaml_bare_dash_items "{yaml_file}" "{norm_file}"
+sub_extract_clash_dialer_proxy_map "{norm_file}" "$DIR/map"
 cat "$DIR/map"
 """)
+        norm_text = norm_file.read_text()
+        self.assertIn('  - name: "BareDashExit"\n', norm_text)
         self.assertEqual(out.splitlines(), [
             "BareDashExit\tHK-Relay\tproxy",
             "CycleGroupExit\tGroupB\tgroup",

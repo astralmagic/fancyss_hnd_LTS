@@ -2258,12 +2258,23 @@ fss_shunt_postprocess_chain_outbounds() {
 			cp -f "${runtime_out}" "${tmp_copy}" || return 1
 			rm -f "${runtime_out}" >/dev/null 2>&1
 			mv -f "${tmp_copy}" "${runtime_out}" || return 1
-			if ! fss_xray_inject_dialer_proxy_to_outbound_file "${runtime_out}" "${dp_tag}"; then
+			if ! fss_xray_inject_dialer_proxy_to_outbound_file "${runtime_out}" "${dp_tag}" "1"; then
 				fss_shunt_log "❌节点 #${node_id} 注入前置代理 ${dp_tag} 失败。"
 				return 1
 			fi
-		elif [ -s "${cache_extra}" ]; then
-			ln -sf "${cache_extra}" "${runtime_extra}" || cp -f "${cache_extra}" "${runtime_extra}" || return 1
+		else
+			if [ -s "${runtime_out}" ] && type fss_xray_clear_external_dialer_proxy_from_outbound_file >/dev/null 2>&1; then
+				if run jq -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+$")' "${runtime_out}" >/dev/null 2>&1; then
+					tmp_copy="${runtime_out}.copy.$$"
+					cp -f "${runtime_out}" "${tmp_copy}" || return 1
+					rm -f "${runtime_out}" >/dev/null 2>&1
+					mv -f "${tmp_copy}" "${runtime_out}" || return 1
+					fss_xray_clear_external_dialer_proxy_from_outbound_file "${runtime_out}" >/dev/null 2>&1 || return 1
+				fi
+			fi
+			if [ -s "${cache_extra}" ]; then
+				ln -sf "${cache_extra}" "${runtime_extra}" || cp -f "${cache_extra}" "${runtime_extra}" || return 1
+			fi
 		fi
 	done < "${ids_file}"
 	return 0
