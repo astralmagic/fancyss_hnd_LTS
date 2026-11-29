@@ -242,6 +242,7 @@ class BackendPartialReloadTests(unittest.TestCase):
             for fn in [
                 "reload_cron_only",
                 "reload_status_only",
+                "ipv6_rule_policy_requires_restart",
                 "restore_firewall_ipv6_mode",
                 "reload_iptables_only",
                 "reload_ipset_wb_only",
@@ -398,7 +399,7 @@ reload_fancyss_scopes "reload_unknown"
     def test_reload_dnsmasq_only_and_dns_dedup(self):
         fns = "\n\n".join(
             extract_shell_function(SSCONFIG_PATH, fn)
-            for fn in ["reload_dnsmasq_only", "reload_scopes"]
+            for fn in ["reload_dnsmasq_only", "reload_scopes", "ipv6_rule_policy_requires_restart"]
         )
         with tempfile.TemporaryDirectory() as tmp:
             log_file = Path(tmp) / "dnsmasq.log"

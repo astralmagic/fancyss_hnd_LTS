@@ -387,8 +387,8 @@ build_shunt_dns_filter() {
 		FSS_DNS_FILTER_GO="$("${CURR_PATH}/scripts/ensure_local_go.sh")" || return 1
 	fi
 	GO111MODULE=off CGO_ENABLED=0 GOOS=linux GOARCH="${go_arch}" GOARM="${go_arm}" GOTOOLCHAIN=local \
-		"${FSS_DNS_FILTER_GO}" build -trimpath -ldflags '-s -w' \
-		-o "${CURR_PATH}/shadowsocks/bin/fss-dns-filter" "${CURR_PATH}/tool/fss-dns-filter"
+		"${FSS_DNS_FILTER_GO}" -C "${CURR_PATH}" build -trimpath -ldflags '-s -w' \
+		-o "${CURR_PATH}/shadowsocks/bin/fss-dns-filter" ./tool/fss-dns-filter
 }
 
 gen_folder(){

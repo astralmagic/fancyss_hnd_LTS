@@ -17,6 +17,7 @@ LOG_FILE=/tmp/upload/ss_log.txt
 CONFIG_FILE=/koolshare/ss/ssr.json
 LOCK_FILE=/var/lock/koolss.lock
 FIREWALL_PROFILE=/var/run/fancyss_firewall_profile
+FSS_SHUNT_DNS_READY_FILE=/var/run/fss_shunt_dns_filter.ready
 WS_PIDFILE=/var/run/fancyss-websocketd.pid
 DNSC_PORT=53
 ISP_DNS1=""
@@ -694,6 +695,14 @@ ipv6_proxy_resolve_node_id() {
 ipv6_proxy_has_rule_policy() {
 	[ "${ss_basic_mode:-}" = "7" ] || return 1
 	fss_require_shunt_lib >/dev/null 2>&1 && fss_shunt_rule_ipv6_requested
+}
+
+ipv6_rule_policy_requires_restart() {
+	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && ipv6_proxy_has_rule_policy; then
+		return 0
+	fi
+	pidof fss-dns-filter >/dev/null 2>&1 ||
+		grep -Eq '"ruleTag"[[:space:]]*:[[:space:]]*"fss_.*_(domain|ip)_v6"' "${XRAY_RUNTIME_CONF:-/koolshare/ss/xray.json}" 2>/dev/null
 }
 
 ipv6_proxy_runtime_mode() {
@@ -2319,10 +2328,7 @@ shunt_hot_restart_eligible() {
 	[ "${ss_basic_shunt_hot_reload}" = "1" ] || return 1
 	[ -x "/koolshare/scripts/ss_shunt_hot_reload.sh" ] || return 1
 	[ -s "/koolshare/ss/xray.json" ] || return 1
-	if { type ipv6_proxy_has_rule_policy >/dev/null 2>&1 && ipv6_proxy_has_rule_policy; } || pidof fss-dns-filter >/dev/null 2>&1 ||
-		grep -Eq '"ruleTag"[[:space:]]*:[[:space:]]*"fss_.*_(domain|ip)_v6"' /koolshare/ss/xray.json; then
-		return 1
-	fi
+	ipv6_rule_policy_requires_restart && return 1
 	pidof xray >/dev/null 2>&1 || return 1
 	return 0
 }
@@ -2505,8 +2511,30 @@ dbus_eset(){
 	fi
 }
 
+prepare_shunt_ipv6_ingress() {
+	FSS_SHUNT_IPV6_INGRESS_ACTIVE=""
+	[ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${FSS_IPV6_RUNTIME_MODE:-}" != "reject_fw" ] &&
+		[ -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || return 0
+	local stage="${FSS_SHUNT_RUNTIME_DIR}/ingress6.restore.$$"
+	(
+		printf '%s\n' 'create fss_shunt_rule6 hash:net family inet6' 'create fss_shunt_rule6_tmp hash:net family inet6' 'flush fss_shunt_rule6_tmp'
+		fss_shunt_emit_ipv6_ingress_cidrs || exit 1
+		printf '%s\n' 'create fss_shunt_dns6 hash:ip family inet6 timeout 300' 'COMMIT'
+	) > "${stage}" && ipset -R -! < "${stage}" >/dev/null 2>&1
+	local result=$?
+	rm -f "${stage}"
+	[ "${result}" = "0" ] || return 1
+	FSS_SHUNT_IPV6_INGRESS_ACTIVE=1
+}
+
+commit_shunt_ipv6_ingress() {
+	printf '%s\n' 'swap fss_shunt_rule6_tmp fss_shunt_rule6' 'destroy fss_shunt_rule6_tmp' 'COMMIT' |
+		ipset -R >/dev/null 2>&1
+}
+
 prepare_shunt_ipv6_dns_filter() {
 	FSS_SHUNT_DNS_FILTER_ACTIVE=""
+	FSS_SHUNT_DNS_UPSTREAM_PORT=""
 	[ "${ss_basic_mode:-}" = "7" ] && [ "${ss_basic_proxy_ipv6:-0}" = "1" ] || return 0
 	fss_require_shunt_lib >/dev/null 2>&1 || return 1
 	# Consume the policy generated with the installed Xray configuration.
@@ -2515,6 +2543,13 @@ prepare_shunt_ipv6_dns_filter() {
 		echo_date "错误：无法加载分流 IPv6 DNS 过滤规则。"
 		return 1
 	fi
+	# Reserve the public DNS and proxy listeners even before they have started.
+	FSS_SHUNT_DNS_UPSTREAM_PORT="$(get_avail_ports 9 | awk '$1 >= 2000 && $1 <= 65000 && $1 !~ /^(2051|2052|2055|2056|3333|3334|7913|23456)$/ {print; exit}')"
+	if [ -z "${FSS_SHUNT_DNS_UPSTREAM_PORT}" ]; then
+		echo_date "错误：无法为分流 IPv6 DNS 上游选择空闲端口。"
+		return 1
+	fi
+	rm -f "${FSS_SHUNT_DNS_READY_FILE}" || return 1
 	FSS_SHUNT_DNS_FILTER_ACTIVE=1
 }
 
@@ -2522,7 +2557,8 @@ start_shunt_ipv6_dns_filter() {
 	[ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ] || return 0
 	local port=7913
 	[ "${ss_basic_dns_serverx}" = "1" ] && port=53
-	run_bg fss-dns-filter -rules "${FSS_SHUNT_DNS_IPV6_FILE}" -listen "[::]:${port}" -upstream "127.0.0.1:7914"
+	run_bg fss-dns-filter -rules "${FSS_SHUNT_DNS_IPV6_FILE}" -listen "[::]:${port}" \
+		-upstream "127.0.0.1:${FSS_SHUNT_DNS_UPSTREAM_PORT}" -ingress-ready "${FSS_SHUNT_DNS_READY_FILE}"
 	detect_running_status3 "fss-dns-filter" "${port}" "0" "1"
 }
 
@@ -2899,7 +2935,7 @@ smartdns_generate_runtime_conf() {
 	local bind_addr="[::]"
 	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
 		bind_addr="127.0.0.1"
-		listen_port="7914"
+		listen_port="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
 	fi
 	: > "${outfile}"
 	[ "${mode}" = "3" ] && generate_smartdns_whitelist_file /tmp/whitelist_ip.txt
@@ -3085,7 +3121,12 @@ start_smartdns(){
 
 	echo_date "启动smartdns，使用smartdns配置文件：${smartdns_conf}"
 	run_bg smartdns -c ${smartdns_conf}
-	detect_running_status3 "smartdns" "53|7913|7914" "0" || return 1
+	local listen_ports="53|7913" force_check=""
+	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
+		listen_ports="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
+		force_check=1
+	fi
+	detect_running_status3 "smartdns" "${listen_ports}" "0" "${force_check}" || return 1
 
 	local caches=$(head /tmp/smartdns_log.txt 2>/dev/null | grep "load cache file" | awk '{print $(NF-1)}')
 	if [ -n "${caches}" ];then
@@ -3561,7 +3602,7 @@ start_chinadns_ng(){
 	local chng_bind_addr="::" chng_protocol="@udp"
 	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
 		chng_bind_addr="127.0.0.1"
-		chng_bind_port="7914"
+		chng_bind_port="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
 		chng_protocol=""
 	fi
 
@@ -3774,6 +3815,9 @@ start_chinadns_ng(){
 	fi
 	
 	detect_running_status chinadns-ng || return 1
+	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
+		detect_running_status3 "chinadns-ng" "${chng_bind_port}" "0" "1" || return 1
+	fi
 	echo_date "---------------------------------------------------------"
 }
 
@@ -6507,7 +6551,7 @@ flush_ipset() {
 		while IFS= read -r set_name
 		do
 			case "${set_name}" in
-			ignlist|ignlist6|white_list|white_list6|white_static|white_static6|black_list|black_list6|black_static|black_static6|chnlist|chnlist6|gfwlist|gfwlist6|router|router6|chnroute|chnroute6)
+			ignlist|ignlist6|white_list|white_list6|white_static|white_static6|black_list|black_list6|black_static|black_static6|chnlist|chnlist6|gfwlist|gfwlist6|router|router6|chnroute|chnroute6|fss_shunt_rule6|fss_shunt_rule6_tmp|fss_shunt_dns6)
 				printf 'flush %s\ndestroy %s\n' "${set_name}" "${set_name}" >> "${restore_file}"
 				;;
 			esac
@@ -6545,6 +6589,9 @@ EOF
 
 		ipset -F chnroute >/dev/null 2>&1 && ipset -X chnroute >/dev/null 2>&1
 		ipset -F chnroute6 >/dev/null 2>&1 && ipset -X chnroute6 >/dev/null 2>&1
+		for set_name in fss_shunt_rule6 fss_shunt_rule6_tmp fss_shunt_dns6; do
+			ipset -F "${set_name}" >/dev/null 2>&1 && ipset -X "${set_name}" >/dev/null 2>&1
+		done
 	fi
 	#remove_redundant_rule
 	local ip_rule_exist=$(ip rule show | grep "lookup 310" | grep -c 310)
@@ -7795,10 +7842,20 @@ init_shunt_chain_v4() {
 init_shunt_chain_v6() {
 	local ingress_mode="$(get_shunt_ingress_mode)"
 	local tproxy_port6="$(get_tproxy_port6)"
+	local set_name=""
 
 	ensure_chain6 nat SHADOWSOCKS6_SHU || return 1
 	ensure_chain6 mangle SHADOWSOCKS6_SHU || return 1
 	ensure_chain6 filter SHADOWSOCKS6_SHU || return 1
+	if [ "${FSS_SHUNT_IPV6_INGRESS_ACTIVE:-}" = "1" ]; then
+		for set_name in fss_shunt_rule6 fss_shunt_dns6; do
+			append_if_not_exists6 nat -A SHADOWSOCKS6_SHU -p tcp -m set --match-set "${set_name}" dst -j REDIRECT --to-ports "${tproxy_port6}" || return 1
+			if [ "${mangle}" = "1" ]; then
+				append_if_not_exists6 mangle -A SHADOWSOCKS6_SHU -p udp -m set --match-set "${set_name}" dst -j TPROXY --on-port "${tproxy_port6}" --tproxy-mark 0x07 || return 1
+			fi
+			append_if_not_exists6 filter -A SHADOWSOCKS6_SHU -p udp -m set --match-set "${set_name}" dst -j REJECT --reject-with icmp6-port-unreachable || return 1
+		done
+	fi
 	if [ "${ingress_mode}" = "5" ]; then
 		append_if_not_exists6 nat -A SHADOWSOCKS6_SHU -p tcp -m set --match-set white_static6 dst -j RETURN || return 1
 		append_if_not_exists6 nat -A SHADOWSOCKS6_SHU -p tcp -m set --match-set white_list6 dst -j RETURN || return 1
@@ -8894,7 +8951,7 @@ check_status() {
 }
 
 disable_ss() {
-	rm -f "${FIREWALL_PROFILE}"
+	rm -f "${FIREWALL_PROFILE}" "${FSS_SHUNT_DNS_READY_FILE}"
 	echo_date ======================= 梅林固件 - 【科学上网】 ========================
 	echo_date
 	echo_date ------------------------- 关闭【科学上网】 -----------------------------
@@ -8993,6 +9050,10 @@ apply_ss() {
 	# 生成代理主程序配置
 	if [ "${ss_basic_mode}" = "7" ]; then
 		creat_shunt_json
+		if ! prepare_shunt_ipv6_ingress; then
+			echo_date "错误：无法准备分流 IPv6 引流规则。"
+			close_in_five flag
+		fi
 	else
 		[ "${ss_basic_type}" == "0" ] && creat_xray_ss_json
 		[ "${ss_basic_type}" == "1" ] && creat_ssr_json
@@ -9059,6 +9120,10 @@ apply_ss() {
 		fi
 		flush_iptables
 	fi
+	if [ "${FSS_SHUNT_IPV6_INGRESS_ACTIVE:-}" = "1" ] && ! commit_shunt_ipv6_ingress; then
+		echo_date "错误：无法启用分流 IPv6 引流规则。"
+		close_in_five flag
+	fi
 	load_iptables || return 1
 	if [ "${FSS_FAIL_CLOSED_RESTART}" = "1" ]; then
 		if ! verify_proxy_ingress_rules; then
@@ -9067,6 +9132,12 @@ apply_ss() {
 		fi
 		if ! remove_fail_closed_guard; then
 			echo_date "警告：卸载临时 Fail-Closed 保护链失败，检测到残留规则！"
+			close_in_five flag
+		fi
+	fi
+	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
+		if ! touch "${FSS_SHUNT_DNS_READY_FILE}"; then
+			echo_date "错误：无法启用分流 IPv6 DNS 引流。"
 			close_in_five flag
 		fi
 	fi
@@ -9123,6 +9194,7 @@ get_status() {
 }
 
 restore_firewall_ipv6_mode() {
+	ipv6_rule_policy_requires_restart && return 1
 	[ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ] || return 0
 	local profile=""
 	read -r profile < "${FIREWALL_PROFILE}" || return 1
@@ -9373,6 +9445,7 @@ dns_udp_relay_targets_match_runtime() {
 
 reload_dns_only() {
 	local socks5_open=""
+	ipv6_rule_policy_requires_restart && return 1
 
 	echo_date "[partial-reload] 正在校验 DNS 局部重载前置条件..."
 	if [ "${ss_basic_status}" != "1" ]; then
@@ -9421,6 +9494,7 @@ reload_dns_process() {
 	local FSS_PARTIAL_RELOAD=1
 	local FSS_FAIL_CLOSED_RESTART=1
 
+	ipv6_rule_policy_requires_restart && return 1
 	fss_base_load_current_node_env || return 1
 	refresh_runtime_context
 	init_protocol_config_paths
@@ -9480,6 +9554,9 @@ reload_scopes() {
 	if [ "${has_ipset}" = "0" ] && [ "${has_dnsmasq}" = "0" ] && [ "${has_dns}" = "0" ] && [ "${has_iptables}" = "0" ] && [ "${has_cron}" = "0" ] && [ "${has_status}" = "0" ]; then
 		return 1
 	fi
+	if [ "${has_ipset}${has_dnsmasq}${has_dns}${has_iptables}" != "0000" ] && ipv6_rule_policy_requires_restart; then
+		return 1
+	fi
 
 	echo_date ======================= 梅林固件 - 【科学上网】 ========================
 	echo_date
@@ -9511,7 +9588,7 @@ firewall_profile() {
 	local core="${ss_basic_type}"
 	[ "${ss_basic_mode}" != "7" ] || core=xray
 	local ipv6=""
-	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ]; then
+	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && { [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ] || ipv6_proxy_has_rule_policy; }; then
 		ipv6=":$(ipv6_proxy_runtime_mode)"
 	fi
 	printf '%s:%s:%s%s\n' "${ss_basic_mode}" "${core}" "${mangle}" "${ipv6}"
@@ -9519,6 +9596,7 @@ firewall_profile() {
 
 firewall_profile_matches() {
 	local active=""
+	ipv6_rule_policy_requires_restart && return 1
 	# Preparing a node exit can change the listening port or fall back to firewall rejection.
 	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-}" = "node" ]; then
 		return 1
@@ -9852,6 +9930,13 @@ start_nat)
 	unset_lock
 	;;
 restart_chinadns_ng)
+	if ipv6_rule_policy_requires_restart; then
+		set_lock
+		apply_ss
+		restart_rc=$?
+		unset_lock
+		exit "${restart_rc}"
+	fi
 	stop_dns_process
 	prepare_shunt_ipv6_dns_filter && start_chinadns_ng && start_shunt_ipv6_dns_filter
 	;;

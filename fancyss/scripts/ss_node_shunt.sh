@@ -1315,7 +1315,13 @@ fss_shunt_prepare_runtime() {
 
 	while IFS="${sep}" read -r rule_id source_type preset custom_b64 target_id ipv6_mode ipv6_id ipv6_identity remark
 	do
-		[ -n "${target_id}" ] || continue
+		ipv6_target=""
+		if [ "${ss_basic_proxy_ipv6:-0}" = "1" ]; then
+			case "${ipv6_mode}" in
+			node) ipv6_target="$(fss_shunt_resolve_rule_ipv6_target "${ipv6_id}" "${ipv6_identity}")" || ipv6_target="REJECT" ;;
+			reject) ipv6_target="REJECT" ;;
+			esac
+		fi
 		case "$(printf '%s' "${target_id}" | tr '[:lower:]' '[:upper:]')" in
 		DIRECT)
 			target_id="DIRECT"
@@ -1324,9 +1330,10 @@ fss_shunt_prepare_runtime() {
 			target_id="REJECT"
 			;;
 		esac
-		if ! fss_shunt_target_is_special "${target_id}"; then
-			fss_shunt_target_is_proxy_node "${target_id}" || continue
+		if ! fss_shunt_target_is_special "${target_id}" && ! fss_shunt_target_is_proxy_node "${target_id}"; then
+			target_id=""
 		fi
+		[ -n "${target_id}${ipv6_target}" ] || continue
 		domain_file="${FSS_SHUNT_RUNTIME_RULE_DIR}/${rule_id}.domains"
 		ip_file="${FSS_SHUNT_RUNTIME_RULE_DIR}/${rule_id}.ips"
 		geoip_file="${FSS_SHUNT_RUNTIME_RULE_DIR}/${rule_id}.geoips"
@@ -1338,21 +1345,15 @@ fss_shunt_prepare_runtime() {
 			rm -f "${domain_file}" "${ip_file}" "${geoip_file}" "${rule_proxy_tmp}" >/dev/null 2>&1
 			continue
 		fi
-		if [ -s "${rule_proxy_tmp}" ] && ! fss_shunt_target_is_special "${target_id}"; then
+		if [ -n "${target_id}" ] && [ -s "${rule_proxy_tmp}" ] && ! fss_shunt_target_is_special "${target_id}"; then
 			cat "${rule_proxy_tmp}" >> "${proxy_tmp}"
 		fi
 		rm -f "${rule_proxy_tmp}" >/dev/null 2>&1
 		echo "${rule_id}|${target_id}|${domain_file}|${source_type}|${preset}|${remark}" >> "${active_tmp}"
-		if [ "${ss_basic_proxy_ipv6:-0}" = "1" ]; then
-			case "${ipv6_mode}" in
-			node)
-				ipv6_target="$(fss_shunt_resolve_rule_ipv6_target "${ipv6_id}" "${ipv6_identity}")" || ipv6_target="REJECT"
-				printf '%s|%s\n' "${rule_id}" "${ipv6_target}" >> "${ipv6_tmp}"
-				;;
-			reject) printf '%s|REJECT\n' "${rule_id}" >> "${ipv6_tmp}" ;;
-			esac
+		[ -z "${ipv6_target}" ] || printf '%s|%s\n' "${rule_id}" "${ipv6_target}" >> "${ipv6_tmp}"
+		if [ -n "${target_id}" ] && ! fss_shunt_target_is_special "${target_id}"; then
+			printf '%s\n' "${target_id}" >> "${targets_tmp}"
 		fi
-		fss_shunt_target_is_special "${target_id}" || echo "${target_id}" >> "${targets_tmp}"
 	done < "${tmp_dir}/rules.txt"
 
 	if [ -s "${targets_tmp}" ]; then
@@ -1369,7 +1370,7 @@ fss_shunt_prepare_runtime() {
 		rebuild_runtime_lists=1
 	fi
 	if [ "${rebuild_runtime_lists}" = "1" ]; then
-		awk -F '|' 'NF >= 2 { t = toupper($2); if (t != "DIRECT" && t != "REJECT" && !seen[$2]++) print $2 }' "${active_tmp}" > "${targets_tmp}"
+		awk -F '|' '$2 ~ /^[0-9]+$/ && !seen[$2]++ {print $2}' "${active_tmp}" > "${targets_tmp}"
 		target_count=$(wc -l < "${targets_tmp}" 2>/dev/null | tr -d ' ')
 		[ -n "${target_count}" ] || target_count=0
 	fi
@@ -1377,7 +1378,12 @@ fss_shunt_prepare_runtime() {
 		head -n "${FSS_SHUNT_MAX_TARGETS}" "${targets_tmp}" > "${targets_tmp}.limit"
 		mv -f "${targets_tmp}.limit" "${targets_tmp}"
 		target_count="${FSS_SHUNT_MAX_TARGETS}"
-		awk -F '|' 'NR==FNR {keep[$1]=1; next} { t = toupper($2) } keep[$2] || t == "DIRECT" || t == "REJECT"' "${targets_tmp}" "${active_tmp}" > "${active_tmp}.keep"
+		awk -F '|' -v OFS='|' '
+			FILENAME == ARGV[1] { keep[$1]=1; next }
+			FILENAME == ARGV[2] { ipv6[$1]=1; next }
+			keep[$2] || $2 == "DIRECT" || $2 == "REJECT" { print; next }
+			ipv6[$1] { $2=""; print }
+		' "${targets_tmp}" "${ipv6_tmp}" "${active_tmp}" > "${active_tmp}.keep" || return 1
 		mv -f "${active_tmp}.keep" "${active_tmp}"
 		rebuild_runtime_lists=1
 	fi
@@ -1817,12 +1823,15 @@ fss_shunt_emit_routing_rule_line() {
 	local inbound_part=""
 
 	[ -n "${values_json}" ] || return 1
+	if [ -n "${ipv6_tag}" ]; then
+		printf '        {"type":"field","ruleTag":"%s_v6","inboundTag":["tproxy-in-v6"],"%s":%s,"outboundTag":"%s"}' "${rule_tag}" "${field_name}" "${values_json}" "${ipv6_tag}"
+		[ -n "${target_id}" ] || return 0
+		printf ',\n'
+	fi
+	[ -n "${target_id}" ] || return 1
 	outbound_tag="$(fss_shunt_target_outbound_tag "${target_id}")"
 	if [ -n "${ipv6_tag}" ] || { fss_shunt_ipv6_override_proxy_rules && ! fss_shunt_target_is_special "${target_id}"; }; then
 		inbound_part='"inboundTag":["tproxy-in"],'
-	fi
-	if [ -n "${ipv6_tag}" ]; then
-		printf '        {"type":"field","ruleTag":"%s_v6","inboundTag":["tproxy-in-v6"],"%s":%s,"outboundTag":"%s"},\n' "${rule_tag}" "${field_name}" "${values_json}" "${ipv6_tag}"
 	fi
 	if [ -n "${rule_tag}" ]; then
 		printf '        {"type":"field","ruleTag":"%s",%s"%s":%s,"outboundTag":"%s"}' "${rule_tag}" "${inbound_part}" "${field_name}" "${values_json}" "${outbound_tag}"
@@ -1837,6 +1846,16 @@ fss_shunt_make_rule_tag() {
 	[ -n "${rule_id}" ] || return 1
 	[ -n "${suffix}" ] || return 1
 	printf 'fss_%s_%s\n' "${rule_id}" "${suffix}"
+}
+
+fss_shunt_inherited_ipv6_tag() {
+	local target_id="$1" global_override="$2"
+	[ -n "${target_id}" ] || return 1
+	if ! fss_shunt_target_is_special "${target_id}"; then
+		# The global catch-all comes after explicit policies and legacy DIRECT/REJECT.
+		[ -z "${global_override}" ] && [ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json" ] || return 1
+	fi
+	fss_shunt_target_outbound_tag "${target_id}"
 }
 
 fss_shunt_emit_routing_rules_json() {
@@ -1866,17 +1885,17 @@ fss_shunt_emit_routing_rules_json() {
 	backend="$(fss_shunt_rule_backend)"
 	while IFS='|' read -r rule_id target_id domain_file source_type preset remark
 	do
-		[ -n "${target_id}" ] || continue
 		[ -n "${domain_file}" ] || continue
+		if [ -n "${target_id}" ] && ! fss_shunt_target_is_special "${target_id}" &&
+			[ ! -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json" ]; then
+			target_id=""
+		fi
 		ipv6_tag=""
 		if [ "${per_rule_ipv6}" = "1" ]; then
-			if ! ipv6_tag="$(fss_shunt_rule_ipv6_tag "${rule_id}")"; then
-				ipv6_tag="${global_ipv6_tag}"
-				if [ -z "${ipv6_tag}" ] || fss_shunt_target_is_special "${target_id}"; then
-					ipv6_tag="$(fss_shunt_target_outbound_tag "${target_id}")"
-				fi
-			fi
+			ipv6_tag="$(fss_shunt_rule_ipv6_tag "${rule_id}" ||
+				fss_shunt_inherited_ipv6_tag "${target_id}" "${global_ipv6_tag}")" || ipv6_tag=""
 		fi
+		[ -n "${target_id}${ipv6_tag}" ] || continue
 		ip_file="${domain_file%.domains}.ips"
 		geoip_file="${domain_file%.domains}.geoips"
 		if [ "${backend}" = "geodata" ] && [ "${source_type}" = "builtin" ] && ! fss_shunt_is_custom_preset "${preset}"; then
@@ -1940,27 +1959,66 @@ fss_shunt_emit_routing_rules_json() {
 # Include earlier non-reject rules so DNS observes the same first domain match as Xray.
 fss_shunt_write_ipv6_dns_policy() {
 	local output="$1"
-	local rule_id="" target_id="" domain_file="" rest="" action=""
+	local rule_id="" target_id="" domain_file="" rest="" action="" ipv6_tag="" global_override=""
 	local tmp="${output}.tmp.$$"
 
 	: > "${tmp}" || return 1
 	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] &&
 		[ -s "${FSS_SHUNT_RUNTIME_ACTIVE_FILE:-}" ] && [ "${FSS_IPV6_RUNTIME_MODE:-}" != "reject_fw" ]; then
+		if fss_shunt_ipv6_override_proxy_rules; then
+			global_override="$(fss_shunt_global_ipv6_outbound_tag)"
+		fi
 		while IFS='|' read -r rule_id target_id domain_file rest
 		do
 			[ -s "${domain_file}" ] || continue
-			action="pass"
-			[ "$(fss_shunt_rule_ipv6_tag "${rule_id}")" = "reject" ] && action="reject"
+			if ipv6_tag="$(fss_shunt_rule_ipv6_tag "${rule_id}")"; then
+				case "${ipv6_tag}" in
+				reject) action="reject" ;;
+				*) action="force" ;;
+				esac
+			else
+				fss_shunt_inherited_ipv6_tag "${target_id}" "${global_override}" >/dev/null || continue
+				action="pass"
+			fi
 			awk -v action="${action}" 'NF {print action "\t" $0}' "${domain_file}" >> "${tmp}" || {
 				rm -f "${tmp}"
 				return 1
 			}
 		done < "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
 	fi
-	if ! grep -q "^reject$(printf '\t')" "${tmp}"; then
+	if ! grep -Eq "^(reject|force)$(printf '\t')" "${tmp}"; then
 		: > "${tmp}" || return 1
 	fi
 	mv -f "${tmp}" "${output}"
+}
+
+fss_shunt_emit_ipv6_ingress_cidrs() {
+	local domain_file="" ip_file="" geoip_file="" geoips=""
+	local exported="${FSS_SHUNT_RUNTIME_DIR}/ingress6.geoip.$$"
+	awk -F '|' '
+		FILENAME == ARGV[1] {explicit[$1]=1; next}
+		explicit[$1] {print $3}
+	' "${FSS_SHUNT_RUNTIME_IPV6_FILE}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" | while IFS= read -r domain_file; do
+		ip_file="${domain_file%.domains}.ips"
+		geoip_file="${domain_file%.domains}.geoips"
+		if [ -s "${geoip_file}" ]; then
+			geoips="$(awk 'NF {printf "%s%s", sep, $0; sep=","}' "${geoip_file}")"
+			if ! fss_shunt_export_ip_assets "${geoips}" "${exported}"; then
+				rm -f "${exported}"
+				return 1
+			fi
+		fi
+		{
+			[ ! -s "${ip_file}" ] || cat "${ip_file}"
+			[ ! -s "${exported}" ] || cat "${exported}"
+		} | awk '/:/ && /^[[:xdigit:]:]+(\/[0-9]+)?$/ {
+			if ($0 ~ /\/0$/) {
+				print "add fss_shunt_rule6_tmp ::/1"
+				print "add fss_shunt_rule6_tmp 8000::/1"
+			} else print "add fss_shunt_rule6_tmp " $0
+		}'
+		rm -f "${exported}"
+	done
 }
 
 fss_shunt_write_hot_reload_state() {
@@ -2274,27 +2332,17 @@ fss_shunt_try_prepare_webtest_outbounds() {
 }
 
 fss_shunt_prune_runtime_targets_by_cache() {
-	local current_id="$1"
 	local tmp_targets="${FSS_SHUNT_RUNTIME_TARGET_FILE}.tmp.$$"
-	local tmp_active="${FSS_SHUNT_RUNTIME_ACTIVE_FILE}.tmp.$$"
+	local cache_ids="$1"
 	local node_id=""
-	local runtime_out=""
 
-	[ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ] || return 0
-	: > "${tmp_targets}"
+	# Keep rule candidates intact so a later build can retry unavailable targets.
 	while IFS= read -r node_id
 	do
-		[ -n "${node_id}" ] || continue
-		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
-		[ -s "${runtime_out}" ] || continue
-		echo "${node_id}" >> "${tmp_targets}"
-	done < "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
-	mv -f "${tmp_targets}" "${FSS_SHUNT_RUNTIME_TARGET_FILE}" || return 1
-	[ -f "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || return 0
-	awk -F '|' 'FILENAME == ARGV[1] { keep[$1]=1; next }
-		keep[$2] || $2 == "DIRECT" || $2 == "REJECT"' \
-		"${FSS_SHUNT_RUNTIME_TARGET_FILE}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" > "${tmp_active}" || return 1
-	mv -f "${tmp_active}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
+		[ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json" ] || continue
+		printf '%s\n' "${node_id}"
+	done < "${cache_ids}" | sort -u > "${tmp_targets}" || return 1
+	mv -f "${tmp_targets}" "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
 }
 
 fss_shunt_prepare_outbound_cache() {
@@ -2316,8 +2364,11 @@ fss_shunt_prepare_outbound_cache() {
 		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
 	fi
 	if [ -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ]; then
-		# IPv6-only targets are optional. Keep all targets also used by IPv4.
-		awk -F '|' '$2 ~ /^[0-9]+$/ {print $2}' "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" >> "${ids_file}" || return 1
+		# An explicit IPv6 rule can remain active even when its IPv4 target fails.
+		awk -F '|' '
+			FILENAME == ARGV[1] {explicit[$1]=1; next}
+			!explicit[$1] && $2 ~ /^[0-9]+$/ {print $2}
+		' "${FSS_SHUNT_RUNTIME_IPV6_FILE}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" >> "${ids_file}" || return 1
 	elif [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
 		cat "${FSS_SHUNT_RUNTIME_TARGET_FILE}" >> "${ids_file}" || return 1
 	fi
@@ -2325,6 +2376,7 @@ fss_shunt_prepare_outbound_cache() {
 	{
 		cat "${ids_file}"
 		[ ! -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ] || cat "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
+		[ ! -f "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || awk -F '|' '$2 ~ /^[0-9]+$/ {print $2}' "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
 		[ ! -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || awk -F '|' '$2 ~ /^[0-9]+$/ {print $2}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}"
 		[ -z "${ipv6_target}" ] || printf '%s\n' "${ipv6_target}"
 	} | sort -u > "${all_ids}" || return 1
@@ -2341,7 +2393,7 @@ fss_shunt_prepare_outbound_cache() {
 			if fss_shunt_try_prepare_webtest_outbounds "${trial_ids}"; then
 				mv -f "${trial_ids}" "${ids_file}" || return 1
 			else
-				fss_shunt_log "IPv6 节点 [#${node_id}] 出站生成失败，对应 IPv6 流量将被拦截。"
+				fss_shunt_log "节点 [#${node_id}] 出站生成失败，受影响的规则使用相应的回退策略。"
 				# The failed build may have cleared the runtime outbounds directory.
 				fss_shunt_try_prepare_webtest_outbounds "${ids_file}" || return 1
 			fi
@@ -2353,7 +2405,7 @@ fss_shunt_prepare_outbound_cache() {
 		FSS_IPV6_RUNTIME_MODE="reject_fw"
 	fi
 	[ -s "${runtime_out}" ] || return 1
-	fss_shunt_prune_runtime_targets_by_cache "${current_id}"
+	fss_shunt_prune_runtime_targets_by_cache "${ids_file}"
 }
 
 fss_shunt_build_xray_config() {

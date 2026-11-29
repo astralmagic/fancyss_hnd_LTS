@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -23,29 +27,34 @@ const testPolicy = "pass\tfull:allow.media.example\n" +
 	"pass\tdomain:late.media.example\n" +
 	"reject\tfull:exact.example\n" +
 	"reject\tkeyword:blocked-keyword\n" +
-	"reject\tregexp:^blocked[0-9]+\\.example$\n"
+	"reject\tregexp:^blocked[0-9]+\\.example$\n" +
+	"force\tdomain:forced.example\n" +
+	"force\tfull:late.media.example\n" +
+	"force\tfull:allow.media.example\n" +
+	"force\tfull:failed.example\n"
 
 func TestPolicyDomainOrder(t *testing.T) {
 	p, err := readPolicy(strings.NewReader(testPolicy))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]bool{
-		"allow.media.example":         false,
-		"other.allow.media.example":   true,
-		"media.example":               true,
-		"late.media.example":          true,
-		"unrelated.example":           false,
-		"nomedia.example":             false,
-		"exact.example":               true,
-		"sub.exact.example":           false,
-		"has-blocked-keyword.example": true,
-		"blocked42.example":           true,
-		"blocked42.example.net":       false,
+	for name, want := range map[string]string{
+		"allow.media.example":         "pass",
+		"other.allow.media.example":   "reject",
+		"media.example":               "reject",
+		"late.media.example":          "reject",
+		"unrelated.example":           "",
+		"nomedia.example":             "",
+		"exact.example":               "reject",
+		"sub.exact.example":           "",
+		"has-blocked-keyword.example": "reject",
+		"blocked42.example":           "reject",
+		"blocked42.example.net":       "",
+		"sub.forced.example":          "force",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := p.rejects(name); got != want {
-				t.Fatalf("rejects = %v, want %v", got, want)
+			if got := p.action(name); got != want {
+				t.Fatalf("action = %q, want %q", got, want)
 			}
 		})
 	}
@@ -71,12 +80,16 @@ func TestRelayKeepsAAndUnmatchedAAAA(t *testing.T) {
 		name  string
 		qtype uint16
 		block bool
+		mark  bool
 	}{
-		{"MEDIA.Example", 28, true},
-		{"media.example", 1, false},
-		{"allow.media.example", 28, false},
-		{"sub.exact.example", 28, false},
-		{"elsewhere.example", 28, false},
+		{"MEDIA.Example", 28, true, false},
+		{"media.example", 1, false, false},
+		{"allow.media.example", 28, false, false},
+		{"sub.exact.example", 28, false, false},
+		{"elsewhere.example", 28, false, false},
+		{"forced.example", 1, false, false},
+		{"forced.example", 28, false, true},
+		{"failed.example", 28, false, true},
 	}
 
 	go func() {
@@ -109,7 +122,21 @@ func TestRelayKeepsAAndUnmatchedAAAA(t *testing.T) {
 		}
 	}()
 
-	r := relay{policy: p, upstream: upstreamTCP.Addr().String()}
+	var marksMu sync.Mutex
+	var marks []string
+	r := relay{policy: p, upstream: upstreamTCP.Addr().String(), markIPv6: func(packet []byte) error {
+		commands, err := ipv6AnswerIPSetCommands(packet)
+		if err != nil {
+			return err
+		}
+		marksMu.Lock()
+		marks = append(marks, commands)
+		marksMu.Unlock()
+		if bytes.HasPrefix(packet[12:], []byte("\x06failed")) {
+			return errors.New("ipset unavailable")
+		}
+		return nil
+	}}
 	frontTCP, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -137,8 +164,23 @@ func TestRelayKeepsAAndUnmatchedAAAA(t *testing.T) {
 						!bytes.Equal(reply[12:], request[12:]) {
 						t.Fatalf("expected AAAA NODATA for %s, got %x", tc.name, reply)
 					}
+				} else if tc.name == "failed.example" {
+					if !bytes.Equal(reply, responseHeader(request, 2, len(request))) {
+						t.Fatalf("expected SERVFAIL on ipset failure, got %x", reply)
+					}
 				} else if !bytes.Equal(reply, upstreamAnswer(request, tc.qtype)) {
 					t.Fatalf("upstream answer changed for %s type %d: %x", tc.name, tc.qtype, reply)
+				}
+				marksMu.Lock()
+				got := append([]string(nil), marks...)
+				marks = nil
+				marksMu.Unlock()
+				if tc.mark {
+					if len(got) != 1 || got[0] != "add fss_shunt_dns6 2001:db8::1 timeout 60\n" {
+						t.Fatalf("unexpected ingress commands for %s: %q", tc.name, got)
+					}
+				} else if len(got) > 0 {
+					t.Fatalf("unexpected ingress mark for %s type %d: %q", tc.name, tc.qtype, got)
 				}
 			}
 		})
@@ -153,4 +195,15 @@ func upstreamAnswer(request []byte, qtype uint16) []byte {
 		return append(packet, 0, 4, 192, 0, 2, 1)
 	}
 	return append(packet, 0, 16, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+}
+
+func TestForcedAnswerWaitsForFirewall(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "firewall-ready")
+	reply := upstreamAnswer(query("forced.example", 28), 28)
+	if err := markIPv6Ingress(reply, ready); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mark before firewall should fail, got %v", err)
+	}
+	if err := markIPv6Ingress(upstreamAnswer(query("forced.example", 1), 1), ready); err != nil {
+		t.Fatalf("response without IPv6 addresses should pass, got %v", err)
+	}
 }

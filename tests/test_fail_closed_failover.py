@@ -181,6 +181,7 @@ log_event() {{ echo "$1" >> '{event_log}'; }}
 echo_date() {{ :; }}
 refresh_runtime_context() {{ :; }}
 shunt_hot_restart_eligible() {{ return 1; }}
+prepare_shunt_ipv6_ingress() {{ :; }}
 ss_pre_stop() {{ log_event ss_pre_stop; }}
 stop_status() {{ log_event stop_status; }}
 kill_process() {{ log_event kill_process; }}
@@ -1418,8 +1419,11 @@ failover_switch switch_backup 24 34
 
     def test_cross_protocol_and_missing_firewall_baseline_force_full_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result = run_bash(functions(SSCONFIG_PATH, "firewall_profile", "firewall_profile_matches") + f"""
+            result = run_bash(functions(SSCONFIG_PATH, "firewall_profile", "firewall_profile_matches",
+                                        "ipv6_rule_policy_requires_restart") + f"""
 FIREWALL_PROFILE='{tmp}/firewall'
+XRAY_RUNTIME_CONF='{tmp}/xray.json'
+pidof() {{ return 1; }}
 iptables() {{ [ "$2" = nat ]; }}
 ss_basic_mode=2
 ss_basic_type=4

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -9,7 +10,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,7 +21,7 @@ import (
 
 type match struct {
 	order  int
-	reject bool
+	action string
 }
 
 type pattern struct {
@@ -38,7 +41,7 @@ func readPolicy(r io.Reader) (policy, error) {
 	scanner := bufio.NewScanner(r)
 	for order := 0; scanner.Scan(); order++ {
 		action, token, ok := strings.Cut(scanner.Text(), "\t")
-		if !ok || (action != "pass" && action != "reject") {
+		if !ok || (action != "pass" && action != "reject" && action != "force") {
 			return p, fmt.Errorf("invalid action at line %d", order+1)
 		}
 		kind, value, ok := strings.Cut(token, ":")
@@ -48,7 +51,7 @@ func readPolicy(r io.Reader) (policy, error) {
 		if value == "" {
 			return p, fmt.Errorf("empty domain token at line %d", order+1)
 		}
-		m := match{order: order, reject: action == "reject"}
+		m := match{order: order, action: action}
 		switch kind {
 		case "full", "domain":
 			table := p.exact
@@ -74,7 +77,7 @@ func readPolicy(r io.Reader) (policy, error) {
 	return p, scanner.Err()
 }
 
-func (p policy) rejects(name string) bool {
+func (p policy) action(name string) string {
 	best, found := p.exact[name]
 	for suffix := name; ; {
 		if candidate, ok := p.suffix[suffix]; ok && (!found || candidate.order < best.order) {
@@ -92,10 +95,10 @@ func (p policy) rejects(name string) bool {
 		}
 		if (candidate.regex != nil && candidate.regex.MatchString(name)) ||
 			(candidate.regex == nil && strings.Contains(name, candidate.contains)) {
-			return candidate.reject
+			return candidate.action
 		}
 	}
-	return found && best.reject
+	return best.action
 }
 
 // Only a standard, single-question IN AAAA lookup can be answered locally.
@@ -137,6 +140,7 @@ func responseHeader(query []byte, flags byte, end int) []byte {
 type relay struct {
 	policy   policy
 	upstream string
+	markIPv6 func([]byte) error
 }
 
 const timeout = 4 * time.Second
@@ -145,16 +149,103 @@ func (r relay) answer(query []byte, network string) []byte {
 	if len(query) < 12 || query[2]&0x80 != 0 {
 		return nil
 	}
-	if name, end, ok := aaaaQuestion(query); ok && r.policy.rejects(name) {
+	name, end, isAAAA := aaaaQuestion(query)
+	action := ""
+	if isAAAA {
+		action = r.policy.action(name)
+	}
+	if action == "reject" {
 		return responseHeader(query, 0, end)
 	}
 	reply, err := exchange(network, r.upstream, query)
 	if err == nil && len(reply) >= 12 && reply[0] == query[0] && reply[1] == query[1] && reply[2]&0x80 != 0 {
+		if action == "force" {
+			if err := r.markIPv6(reply); err != nil {
+				return responseHeader(query, 2, end)
+			}
+		}
 		return reply
 	}
 	reply = responseHeader(query, 2, 12) // SERVFAIL
 	clear(reply[4:6])
 	return reply
+}
+
+// Only answer records are used to learn IPv6 destinations. Compression
+// pointers can be skipped here because the owner name is not needed.
+func skipDNSName(packet []byte, offset int) (int, error) {
+	for offset < len(packet) {
+		n := int(packet[offset])
+		switch {
+		case n == 0:
+			return offset + 1, nil
+		case n <= 63:
+			offset += 1 + n
+		case n >= 192 && offset+1 < len(packet):
+			return offset + 2, nil
+		default:
+			return 0, errors.New("invalid DNS name")
+		}
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func ipv6AnswerIPSetCommands(packet []byte) (string, error) {
+	if len(packet) < 12 {
+		return "", io.ErrUnexpectedEOF
+	}
+	if packet[2]&0x02 != 0 || packet[3]&0x0f != 0 || binary.BigEndian.Uint16(packet[6:8]) == 0 {
+		return "", nil // A truncated UDP response is retried over TCP.
+	}
+	if binary.BigEndian.Uint16(packet[4:6]) != 1 {
+		return "", errors.New("expected one DNS question")
+	}
+	end, err := skipDNSName(packet, 12)
+	if err != nil || end+4 > len(packet) {
+		return "", io.ErrUnexpectedEOF
+	}
+	var commands strings.Builder
+	offset := end + 4
+	for count := int(binary.BigEndian.Uint16(packet[6:8])); count > 0; count-- {
+		end, err = skipDNSName(packet, offset)
+		if err != nil || end+10 > len(packet) {
+			return "", io.ErrUnexpectedEOF
+		}
+		offset = end + 10 + int(binary.BigEndian.Uint16(packet[end+8:end+10]))
+		if offset > len(packet) {
+			return "", io.ErrUnexpectedEOF
+		}
+		if binary.BigEndian.Uint32(packet[end:end+4]) != 28<<16|1 {
+			continue
+		}
+		if offset-end-10 != 16 {
+			return "", errors.New("invalid AAAA record length")
+		}
+		addr := netip.AddrFrom16([16]byte(packet[end+10 : offset]))
+		if addr.Is4In6() || !addr.IsGlobalUnicast() {
+			continue
+		}
+		// Zero means permanent to ipset. Allow one second for zero-TTL answers.
+		const maxIPSetTimeout = 2147483
+		ttl := max(1, min(binary.BigEndian.Uint32(packet[end+4:end+8]), maxIPSetTimeout))
+		fmt.Fprintf(&commands, "add fss_shunt_dns6 %s timeout %d\n", addr, ttl)
+	}
+	return commands.String(), nil
+}
+
+func markIPv6Ingress(packet []byte, ready string) error {
+	commands, err := ipv6AnswerIPSetCommands(packet)
+	if err != nil || commands == "" {
+		return err
+	}
+	if _, err := os.Stat(ready); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ipset", "-R", "-!")
+	cmd.Stdin = strings.NewReader(commands + "COMMIT\n")
+	return cmd.Run()
 }
 
 var udpBufPool = sync.Pool{
@@ -295,13 +386,14 @@ func (r relay) serveTCP(listener net.Listener) error {
 }
 
 func main() {
-	var path, address, upstream string
+	var path, address, upstream, ready string
 	flag.StringVar(&path, "rules", "", "ordered shunt DNS policy file")
 	flag.StringVar(&address, "listen", "", "DNS listen address")
 	flag.StringVar(&upstream, "upstream", "", "local DNS resolver address")
+	flag.StringVar(&ready, "ingress-ready", "", "file created after IPv6 firewall installation")
 	check := flag.Bool("check", false, "validate the rule file and exit")
 	flag.Parse()
-	if path == "" || (!*check && (address == "" || upstream == "")) {
+	if path == "" || (!*check && (address == "" || upstream == "" || ready == "")) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -325,7 +417,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	r := relay{policy: p, upstream: upstream}
+	r := relay{policy: p, upstream: upstream, markIPv6: func(packet []byte) error {
+		return markIPv6Ingress(packet, ready)
+	}}
 	go func() { log.Fatal(r.serveUDP(udp)) }()
 	log.Fatal(r.serveTCP(tcp))
 }
