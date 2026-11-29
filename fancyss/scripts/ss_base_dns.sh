@@ -792,7 +792,9 @@ EOF
 
 	local ipv6_allow_aaaa="0"
 	if [ "${ss_basic_proxy_ipv6}" = "1" ]; then
-		if [ "${ss_basic_proxy_ipv6_outbound}" = "reject" ] && [ "${mode}" != "7" ]; then
+		if [ "${FSS_IPV6_RUNTIME_MODE:-}" = "reject_fw" ]; then
+			ipv6_allow_aaaa="0"
+		elif [ "${ss_basic_proxy_ipv6_outbound}" = "reject" ] && [ "${mode}" != "7" ]; then
 			ipv6_allow_aaaa="0"
 		else
 			ipv6_allow_aaaa="1"

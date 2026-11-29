@@ -61,8 +61,38 @@ refresh_runtime_context() {
 	WEB_ACTION=$(ps | grep "ss_config.sh" | grep -v grep)
 }
 
+extract_xray_outbound_server_addr() {
+	local out_file="$1"
+	[ -s "${out_file}" ] || return 1
+	run jq -r '[.settings.vnext[]?.address, .settings.servers[]?.address, .settings.address] | map(select(type == "string" and length > 0)) | .[0] // empty' "${out_file}" 2>/dev/null
+}
+
+resolve_ipv6_exit_server_addr() {
+	if [ -n "${FSS_IPV6_EXIT_SERVER_ADDR:-}" ]; then
+		printf '%s\n' "${FSS_IPV6_EXIT_SERVER_ADDR}"
+		return 0
+	fi
+	[ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" = "node" ] || return 1
+	if type ipv6_proxy_runtime_mode >/dev/null 2>&1 && [ "$(ipv6_proxy_runtime_mode)" != "tproxy_v6" ]; then
+		return 1
+	fi
+	local target_id="" out_file="" addr=""
+	if type ipv6_proxy_resolve_node_id >/dev/null 2>&1; then
+		target_id="$(ipv6_proxy_resolve_node_id 2>/dev/null)" || target_id=""
+	else
+		target_id="${ss_basic_proxy_ipv6_node:-}"
+	fi
+	[ -n "${target_id}" ] || return 1
+	out_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR:-/tmp/fancyss_shunt/outbounds}/${target_id}_outbounds.json"
+	addr="$(extract_xray_outbound_server_addr "${out_file}" 2>/dev/null)" || addr=""
+	[ -n "${addr}" ] || return 1
+	FSS_IPV6_EXIT_SERVER_ADDR="${addr}"
+	printf '%s\n' "${addr}"
+}
+
 add_wan_bypass_ips_to_ignlist() {
 	local _ip=""
+	local ipv6_exit_addr="${FSS_IPV6_EXIT_SERVER_ADDR:-}"
 	for _ip in ${ISP_DNS1} ${ISP_DNS2}; do
 		[ -n "${_ip}" ] || continue
 		case "${_ip}" in
@@ -90,14 +120,17 @@ add_wan_bypass_ips_to_ignlist() {
 			;;
 		esac
 	fi
-	if [ -n "${FSS_IPV6_EXIT_SERVER_ADDR:-}" ]; then
-		case "${FSS_IPV6_EXIT_SERVER_ADDR}" in
+	if [ -z "${ipv6_exit_addr}" ] && type resolve_ipv6_exit_server_addr >/dev/null 2>&1; then
+		ipv6_exit_addr="$(resolve_ipv6_exit_server_addr 2>/dev/null)" || ipv6_exit_addr=""
+	fi
+	if [ -n "${ipv6_exit_addr}" ]; then
+		case "${ipv6_exit_addr}" in
 		*:*)
-			ipset -! add ignlist6 "${FSS_IPV6_EXIT_SERVER_ADDR}" >/dev/null 2>&1 || true
+			ipset -! add ignlist6 "${ipv6_exit_addr}" >/dev/null 2>&1 || true
 			;;
 		*)
-			if printf '%s' "${FSS_IPV6_EXIT_SERVER_ADDR}" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
-				ipset -! add ignlist "${FSS_IPV6_EXIT_SERVER_ADDR}" >/dev/null 2>&1 || true
+			if printf '%s' "${ipv6_exit_addr}" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+				ipset -! add ignlist "${ipv6_exit_addr}" >/dev/null 2>&1 || true
 			fi
 			;;
 		esac
@@ -406,6 +439,61 @@ ipv4_probe_wan_iface() {
 	'
 }
 
+# 收集可直连的 IPv4 DNS，避免 Fail-Closed 重启期间 127.0.0.1 或 router ipset 劫持导致域名解析失败。
+ipv4_probe_dns_servers() {
+	local unit dns_file="${IPV4_PROBE_RESOLV_FILE:-/tmp/resolv.dnsmasq}"
+	{
+		for unit in 0 1; do
+			nvram get "wan${unit}_dns" 2>/dev/null
+		done
+		if [ -r "${dns_file}" ]; then
+			awk -F '=' '/^[[:space:]]*server=/{print $2}' "${dns_file}" 2>/dev/null
+		fi
+		printf '%s\n%s\n' "223.5.5.5" "119.29.29.29"
+	} | tr ' \t,' '\n\n\n' | awk -v fc="${FSS_FAIL_CLOSED_RESTART:-0}" '
+		{
+			if ($0 ~ /\//) next
+			sub(/[#@].*$/, "", $0)
+			n_oct = split($0, o, ".")
+			if (n_oct != 4) next
+			bad = 0
+			for (i = 1; i <= 4; i++) {
+				if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) { bad = 1; break }
+			}
+			if (bad) next
+			if ($0 == "0.0.0.0" || o[1] + 0 == 127) next
+			if (fc == "1" && ($0 == "8.8.8.8" || $0 == "8.8.4.4" || $0 == "1.1.1.1" || $0 == "9.9.9.9" || $0 == "9.9.9.10" || $0 == "9.9.9.11" || $0 == "149.112.112.112" || $0 == "149.112.112.11" || $0 == "149.112.112.10")) next
+			if (!seen[$0]++) {
+				print $0
+				if (++cnt >= 4) exit
+			}
+		}
+	'
+}
+
+ipv4_probe_resolve_host() {
+	local host="$1" dns_ip="" ip=""
+	[ -n "${host}" ] || return 1
+	for dns_ip in $(ipv4_probe_dns_servers); do
+		ip=$(run dnsclient -4 -q -p 53 -t 1 -i 1 "@${dns_ip}" "${host}" 2>/dev/null | head -n1)
+		if printf '%s\n' "${ip}" | awk '
+			{
+				n_oct = split($0, o, ".")
+				if (n_oct != 4) exit 1
+				for (i = 1; i <= 4; i++) {
+					if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) exit 1
+				}
+				if ($0 == "0.0.0.0" || o[1] + 0 == 127) exit 1
+				exit 0
+			}
+		'; then
+			printf '%s\n' "${ip}"
+			return 0
+		fi
+	done
+	return 1
+}
+
 check_internet4(){
 	# 开启插件之前必须检查网络，如果网络不通，则插件不予开启
 	# 考虑到本插件可能的国外环境用户，最后添加8.8.8.8的检测
@@ -436,14 +524,23 @@ check_internet4(){
 	fi
 
 	echo_date "IPv4 ping 检测均未收到回应，尝试 WAN 直连 HTTP 204 检测..."
-	local wan_iface url status rc
+	local wan_iface url host resolved_ip status rc
 	wan_iface=$(ipv4_probe_wan_iface)
 	if [ -n "${wan_iface}" ]; then
 		for url in http://connectivitycheck.platform.hicloud.com/generate_204 http://connect.rom.miui.com/generate_204; do
 			# -q 禁用 curlrc，保持 IPv4 直连，不跟随门户重定向。
+			host="${url#http://}"
+			host="${host%%/*}"
+			resolved_ip=$(ipv4_probe_resolve_host "${host}") || resolved_ip=""
 			rc=0
-			status=$(run curl-fancyss -q -4 -s --noproxy '*' --interface "if!${wan_iface}" \
-				--connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' "${url}") || rc=$?
+			if [ -n "${resolved_ip}" ]; then
+				status=$(run curl-fancyss -q -4 -s --noproxy '*' --interface "if!${wan_iface}" \
+					--resolve "${host}:80:${resolved_ip}" \
+					--connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' "${url}") || rc=$?
+			else
+				status=$(run curl-fancyss -q -4 -s --noproxy '*' --interface "if!${wan_iface}" \
+					--connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' "${url}") || rc=$?
+			fi
 			if [ "${rc}" = "0" ] && [ "${status}" = "204" ]; then
 				echo_date "✅️ IPv4 HTTP 检测通过（${wan_iface}，${url}，HTTP 204），继续！"
 				return 0
@@ -5621,6 +5718,7 @@ creat_shunt_json() {
 		echo_date "错误：xray分流配置生成失败，请检查兜底节点和分流规则设置。"
 		close_in_five flag
 	}
+	resolve_ipv6_exit_server_addr >/dev/null 2>&1 || true
 	test_xray_conf "${shunt_config}"
 	case "$?" in
 	0)
@@ -8051,13 +8149,19 @@ _start_ipv6_reject_iptables() {
 
 	ensure_chain6 filter SHADOWSOCKS6_BLOCK_SHU || return 1
 	ip6tables -t filter -F SHADOWSOCKS6_BLOCK_SHU >/dev/null 2>&1 || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set chnlist6 dst -j RETURN || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set chnroute6 dst -j RETURN || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_static6 dst -j RETURN || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_list6 dst -j RETURN || return 1
-	append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	if [ "${ss_basic_shunt_ingress_mode:-2}" = "5" ]; then
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_static6 dst -j RETURN || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_list6 dst -j RETURN || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	else
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set black_static6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set black_list6 dst -j SHADOWSOCKS6_BLOCK_ACT || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set chnlist6 dst -j RETURN || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set chnroute6 dst -j RETURN || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_static6 dst -j RETURN || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_list6 dst -j RETURN || return 1
+		append_if_not_exists6 filter -A SHADOWSOCKS6_BLOCK_SHU -j SHADOWSOCKS6_BLOCK_ACT || return 1
+	fi
 
 	local acl_nu="${IPV6_ACL_RULES}"
 	if [ -n "${acl_nu}" ]; then
@@ -8807,6 +8911,9 @@ apply_ss() {
 		[ "${ss_basic_type}" == "4" ] && creat_vless_json
 		[ "${ss_basic_type}" == "5" ] && creat_trojan_json
 		[ "${ss_basic_type}" == "8" ] && creat_hy2_json
+	fi
+	if [ -n "${FSS_IPV6_EXIT_SERVER_ADDR:-}" ]; then
+		add_wan_bypass_ips_to_ignlist
 	fi
 
 	local bootstrap_dns_first="0"

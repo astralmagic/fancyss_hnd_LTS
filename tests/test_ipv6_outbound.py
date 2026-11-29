@@ -660,6 +660,105 @@ ss_basic_proxy_ipv6_node_identity=disappeared
     def test_global_proxy_form_save(self):
         subprocess.run(["node", str(ROOT / "tests/proxy_form_save.js")], check=True, cwd=ROOT)
 
+    def test_shunt_full_ingress_reject_chain_and_smartdns_reject_fw_fallback(self):
+        ip6_fns = "\n\n".join(
+            extract_shell_function(SSCONFIG, fn)
+            for fn in [
+                "ensure_chain_with_cmd",
+                "ensure_chain6",
+                "append_if_not_exists_with_cmd",
+                "append_if_not_exists6",
+                "get_action_chain6_block",
+                "_start_ipv6_reject_iptables",
+            ]
+        )
+        dns_fn = extract_shell_function(BASE_DNS_SH, "generate_smartdns_runtime_policy_file")
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "ip6_shu5.log"
+            policy_file = Path(tmp) / "smartdns_policy.conf"
+            script = f"""
+{ip6_fns}
+{dns_fn}
+ss_basic_mode="7"
+ss_basic_shunt_ingress_mode="5"
+IPV6_ACL_DEFAULT_PORTS="all"
+IPV6_ACL_DEFAULT_LABEL="全部主机"
+IPV6_ACL_DEFAULT_MODE="7"
+IPV6_ACL_RULES=""
+resolve_ipv6_default_acl() {{ :; }}
+get_mode_name() {{ echo "xray分流模式"; }}
+get_jump_mode() {{ echo "j"; }}
+echo_date() {{ :; }}
+ip6tables() {{
+    case "$*" in
+        *" -C "*|*" -L "*) return 1 ;;
+    esac
+    printf '%s\\n' "$*" >> "{log_file}"
+    return 0
+}}
+_start_ipv6_reject_iptables
+ss_basic_mode="2"
+ss_basic_proxy_ipv6="1"
+ss_basic_proxy_ipv6_outbound="node"
+FSS_IPV6_RUNTIME_MODE="reject_fw"
+generate_smartdns_runtime_policy_file "{policy_file}"
+"""
+            subprocess.run(["sh", "-ec", script], capture_output=True, text=True, check=True)
+            shu_rules = [
+                line for line in log_file.read_text(encoding="utf-8").splitlines()
+                if "-A SHADOWSOCKS6_BLOCK_SHU " in line
+            ]
+            self.assertEqual(
+                shu_rules,
+                [
+                    "-t filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_static6 dst -j RETURN",
+                    "-t filter -A SHADOWSOCKS6_BLOCK_SHU -m set --match-set white_list6 dst -j RETURN",
+                    "-t filter -A SHADOWSOCKS6_BLOCK_SHU -j SHADOWSOCKS6_BLOCK_ACT",
+                ],
+            )
+            policy = policy_file.read_text(encoding="utf-8")
+            self.assertIn("force-AAAA-SOA yes", policy)
+            self.assertIn("address /domain-set:chnlist/-6", policy)
+
+    def test_ipv6_exit_server_added_to_ignlist_on_cold_start_and_reload(self):
+        fns = "\n\n".join(
+            extract_shell_function(SSCONFIG, fn)
+            for fn in [
+                "extract_xray_outbound_server_addr",
+                "resolve_ipv6_exit_server_addr",
+                "add_wan_bypass_ips_to_ignlist",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "outbounds"
+            out_dir.mkdir()
+            (out_dir / "9_outbounds.json").write_text(
+                json.dumps({"tag": "proxy9", "protocol": "vless", "settings": {"vnext": [{"address": "2001:db8::9", "port": 443}]}}),
+                encoding="utf-8",
+            )
+            ipset_log = Path(tmp) / "ipset.log"
+            script = f"""
+{fns}
+run() {{ "$@"; }}
+ipv6_proxy_runtime_mode() {{ echo "tproxy_v6"; }}
+ipv6_proxy_resolve_node_id() {{ echo "9"; }}
+ipset() {{ printf '%s\\n' "$*" >> "{ipset_log}"; return 0; }}
+ISP_DNS1=""
+ISP_DNS2=""
+WAN_IPADDR=""
+FSS_IPV6_EXIT_SERVER_ADDR=""
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR="{out_dir}"
+ss_basic_proxy_ipv6="1"
+ss_basic_proxy_ipv6_outbound="node"
+add_wan_bypass_ips_to_ignlist
+"""
+            subprocess.run(["sh", "-ec", script], capture_output=True, text=True, check=True)
+            entries = ipset_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("-! add ignlist6 2001:db8::9", entries)
+
+            apply_ss = extract_shell_function(SSCONFIG, "apply_ss")
+            self.assertIn("if [ -n \"${FSS_IPV6_EXIT_SERVER_ADDR:-}\" ]; then\n\t\tadd_wan_bypass_ips_to_ignlist", apply_ss)
+
     def test_ui_and_hint_wired(self):
         asp = ASP_PATH.read_text(encoding="utf-8")
         menu = MENU_JS_PATH.read_text(encoding="utf-8")
