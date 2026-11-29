@@ -894,6 +894,151 @@ test "$(cat "$DIR/dispatched")" = 2
 test "$(wc -l < "$DIR/rejected" | tr -d ' ')" = 2
 """)
 
+    def test_webtest_purges_invalid_chain_from_cache_index_and_helpers_and_marks_failed(self):
+        cache_nodes = self.work / "cache_nodes"
+        cache_meta = self.work / "cache_meta"
+        cache_nodes.mkdir()
+        cache_meta.mkdir()
+        (cache_nodes / "1_outbounds.json").write_text('{"tag":"proxy1","protocol":"shadowsocks"}')
+        (cache_nodes / "1_start.sh").write_text("#!/bin/sh\necho bad-obfs\n")
+        (cache_nodes / "1_stop.sh").write_text("#!/bin/sh\n")
+        (cache_meta / "1.meta").write_text("has_start=1\nstart_port=10030\n")
+        (cache_nodes / "2_outbounds.json").write_text('{"tag":"proxy2","protocol":"trojan"}')
+        index_file = self.work / "cache.index"
+        index_file.write_text("1|10030\n2|\n")
+        ids_file = self.work / "ids.txt"
+        ids_file.write_text("1\n2\n")
+
+        nodes = {
+            "1": {"type": "0", "ss_obfs": "tls", "name": "BadObfsChain", "_dialer_proxy": "2"},
+            "2": {"type": "5", "name": "GoodTrojan", "server": "2.2.2.2", "port": "443"},
+        }
+        self.run_shell(nodes, [(WEBTEST_PATH, [
+            "wt_emit_extra_outbounds_json_items",
+            "wt_purge_invalid_chain_cache_node",
+            "wt_postprocess_chain_cache_node",
+            "wt_postprocess_chain_cache_all",
+            "wt_webtest_cache_write_all_outbounds",
+            "wt_materialize_cached_nodes",
+        ])], f"""
+FSS_WEBTEST_CACHE_NODE_DIR="{cache_nodes}"
+FSS_WEBTEST_CACHE_META_DIR="{cache_meta}"
+FSS_WEBTEST_CACHE_INDEX_FILE="{index_file}"
+FSS_WEBTEST_CACHE_AGG_OUTBOUNDS_FILE="$DIR/all_outbounds.json"
+wt_webtest_cache_prepare_dirs() {{ mkdir -p "$FSS_WEBTEST_CACHE_NODE_DIR" "$FSS_WEBTEST_CACHE_META_DIR"; }}
+wt_mark_failed_result() {{ printf '%s\\n' "$1" >> "$DIR/marked_failed"; }}
+wt_postprocess_chain_cache_all
+test ! -e "{cache_nodes}/1_outbounds.json"
+test ! -e "{cache_nodes}/1_start.sh"
+test ! -e "{cache_nodes}/1_stop.sh"
+test ! -e "{cache_meta}/1.meta"
+test -s "{cache_nodes}/2_outbounds.json"
+if grep -q '^1|' "{index_file}"; then exit 1; fi
+wt_materialize_cached_nodes "{ids_file}" "$DIR/materialized.txt"
+test "$(cat "$DIR/marked_failed")" = 1
+test "$(awk -F '|' '{{print $1}}' "$DIR/materialized.txt")" = 2
+""")
+
+    def test_wan_action_config_reuse_still_bypasses_chain_hop_ips(self):
+        cfg = self.work / "vless.json"
+        original = json.dumps({
+            "outbounds": [
+                {"tag": "proxy1", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.10", "port": 443}]}, "streamSettings": {"sockopt": {"dialerProxy": "proxy2"}}},
+                {"tag": "proxy2", "protocol": "trojan", "settings": {"servers": [{"address": "198.51.100.77", "port": 443}]}},
+            ]
+        })
+        cfg.write_text(original)
+        ipset_log = self.work / "ipset.log"
+        self.run_shell({}, [(SSCONFIG_PATH, [
+            "record_chain_bypass_host_or_ip",
+            "record_chain_bypass_addrs_from_config",
+            "creat_vless_json",
+        ])], f"""
+WEB_ACTION=""
+WAN_ACTION="1"
+VLESS_CONFIG_FILE="{cfg}"
+__get_type_abbr_name() {{ echo vless; }}
+ipset() {{ printf '%s\\n' "$*" >> "{ipset_log}"; }}
+creat_vless_json
+case " ${{FSS_CHAIN_EXTRA_BYPASS_IPS}} " in
+*" 198.51.100.77 "*) ;;
+*) exit 1 ;;
+esac
+""")
+        self.assertEqual(cfg.read_text(), original)
+        self.assertIn("add ignlist 198.51.100.77", ipset_log.read_text())
+
+    def test_clash_yaml_bare_dash_item_and_group_cycle_handled_safely(self):
+        (self.work / "sub.yaml").write_text("""
+proxies:
+  -
+    name: "BareDashExit"
+    type: vless
+    server: jp.example.com
+    port: 443
+    dialer-proxy: "HK-Relay"
+  - {name: "CycleGroupExit", dialer-proxy: "GroupA"}
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies: [GroupB]
+  - name: "GroupB"
+    type: select
+    proxies: [GroupA]
+""", encoding="utf-8")
+        out = self.run_shell({}, [(SUBSCRIBE_PATH, ["sub_extract_clash_dialer_proxy_map"])], """
+sub_extract_clash_dialer_proxy_map "$DIR/sub.yaml" "$DIR/map"
+cat "$DIR/map"
+""")
+        self.assertEqual(out.splitlines(), [
+            "BareDashExit\tHK-Relay\tproxy",
+            "CycleGroupExit\tGroupB\tgroup",
+        ])
+
+    def test_web_ui_keeps_dialer_row_visible_for_non_xray_node_with_unresolved_binding(self):
+        js_check = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const html = fs.readFileSync(process.argv[1], 'utf8');
+function extractFn(name) {
+    const start = html.indexOf('function ' + name + '(');
+    assert.notEqual(start, -1, 'Missing function ' + name);
+    let depth = 0, inStr = '', esc = false, started = false;
+    for (let i = start; i < html.length; i++) {
+        const ch = html[i];
+        if (inStr) {
+            if (esc) { esc = false; continue; }
+            if (ch === '\\') { esc = true; continue; }
+            if (ch === inStr) inStr = '';
+            continue;
+        }
+        if (ch === '"' || ch === "'") { inStr = ch; continue; }
+        if (ch === '{') { depth++; started = true; }
+        else if (ch === '}') {
+            depth--;
+            if (started && depth === 0) return html.slice(start, i + 1);
+        }
+    }
+    throw new Error('Unclosed function ' + name);
+}
+const code = ['getFieldValue', 'getFieldChecked', 'getNodeCtx'].map(extractFn).join('\n');
+const fields = { ss_node_table_dialer_proxy: { value: '__unresolved__', checked: false } };
+const ctx = vm.createContext({
+    save_flag: 'anytls',
+    E: id => fields[id] || { value: '', checked: false },
+    should_show_xray_flow: () => false,
+    get_node_table_xray_protocol: () => 'vless',
+});
+vm.runInContext(code, ctx);
+assert.equal(ctx.getNodeCtx().chain_proxy_on, true);
+fields.ss_node_table_dialer_proxy.value = '';
+assert.equal(ctx.getNodeCtx().chain_proxy_on, false);
+"""
+        res = subprocess.run(["node", "-e", js_check, str(WEB_ASP_PATH)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

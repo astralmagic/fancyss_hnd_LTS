@@ -4110,27 +4110,32 @@ sub_extract_clash_dialer_proxy_map(){
 			}
 
 			if (section == "proxies") {
-				if (tr ~ /^-[ \t]/ && (item_indent < 0 || ind == item_indent)) {
+				if ((tr == "-" || tr ~ /^-[ \t]/) && (item_indent < 0 || ind == item_indent)) {
 					flush_proxy()
 					item_indent = ind
-					match(tr, /^-[ \t]+/)
-					field_indent = ind + RLENGTH
-					rest = trim(substr(tr, 2))
-					if (substr(rest, 1, 1) == "{" && substr(rest, length(rest), 1) == "}") {
-						split_flow_kv(substr(rest, 2, length(rest) - 2), kv)
-						if ("name" in kv) cur_p_name = unquote(kv["name"])
-						if ("dialer-proxy" in kv) cur_p_dialer = unquote(kv["dialer-proxy"])
-						flush_proxy()
+					if (tr == "-") {
+						field_indent = -1
 					} else {
-						cpos = index(rest, ":")
-						if (cpos > 1) {
-							k = trim(substr(rest, 1, cpos - 1))
-							v = trim(substr(rest, cpos + 1))
-							if (k == "name") cur_p_name = unquote(v)
-							else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
+						match(tr, /^-[ \t]+/)
+						field_indent = ind + RLENGTH
+						rest = trim(substr(tr, 2))
+						if (substr(rest, 1, 1) == "{" && substr(rest, length(rest), 1) == "}") {
+							split_flow_kv(substr(rest, 2, length(rest) - 2), kv)
+							if ("name" in kv) cur_p_name = unquote(kv["name"])
+							if ("dialer-proxy" in kv) cur_p_dialer = unquote(kv["dialer-proxy"])
+							flush_proxy()
+						} else {
+							cpos = index(rest, ":")
+							if (cpos > 1) {
+								k = trim(substr(rest, 1, cpos - 1))
+								v = trim(substr(rest, cpos + 1))
+								if (k == "name") cur_p_name = unquote(v)
+								else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
+							}
 						}
 					}
-				} else if (ind == field_indent) {
+				} else if (item_indent >= 0 && ((field_indent < 0 && ind > item_indent) || ind == field_indent)) {
+					if (field_indent < 0) field_indent = ind
 					cpos = index(tr, ":")
 					if (cpos > 1) {
 						k = trim(substr(tr, 1, cpos - 1))
@@ -4199,6 +4204,7 @@ sub_extract_clash_dialer_proxy_map(){
 						break
 					}
 				}
+				if (target in group_exists) kind = "group"
 				if (pname != "" && target != "") {
 					printf "%s\t%s\t%s\n", pname, target, kind
 				}

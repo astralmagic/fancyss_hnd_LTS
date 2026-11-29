@@ -402,23 +402,24 @@ wt_wrap_user_outbound_json() {
 wt_apply_chain_dialer_to_outbound() {
 	local nu="$1"
 	local out_file="$2"
+	local prefix=""
 	local extra_file=""
-	local hops=""
+	local start_file=""
+	local stop_file=""
 	local first_hop=""
 	local tmp_extra=""
 
 	[ -n "${nu}" ] && [ -s "${out_file}" ] || return 0
-	type fss_node_get_dialer_proxy_meta >/dev/null 2>&1 || return 0
-	fss_node_get_dialer_proxy_meta "${nu}" >/dev/null 2>&1 || return 0
-	if [ -z "${FSS_NODE_DIALER_PROXY}" ] && [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" != "1" ]; then
-		return 0
-	fi
-	extra_file="${out_file%_outbounds.json}_extra_outbounds.json"
-	if ! hops="$(fss_chain_resolve_node_hops "${nu}" 2>/dev/null)"; then
-		rm -f "${out_file}" "${extra_file}" >/dev/null 2>&1
+	type fss_chain_resolve_node_hops >/dev/null 2>&1 || return 0
+	prefix="${out_file%_outbounds.json}"
+	extra_file="${prefix}_extra_outbounds.json"
+	start_file="${prefix}_start.sh"
+	stop_file="${prefix}_stop.sh"
+	if ! fss_chain_resolve_node_hops "${nu}" >/dev/null 2>&1; then
+		rm -f "${out_file}" "${extra_file}" "${start_file}" "${stop_file}" >/dev/null 2>&1
 		return 1
 	fi
-	first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
+	first_hop="$(printf '%s\n' "${FSS_CHAIN_RESOLVED_HOPS}" | sed -n '2p')"
 	[ -n "${first_hop}" ] || return 0
 	if [ -s "${extra_file}" ]; then
 		tmp_extra="${extra_file}.dp.$$"
@@ -436,12 +437,12 @@ wt_apply_chain_dialer_to_outbound() {
 		' "${extra_file}" > "${tmp_extra}" 2>/dev/null; then
 			mv -f "${tmp_extra}" "${extra_file}"
 		else
-			rm -f "${tmp_extra}" >/dev/null 2>&1
+			rm -f "${tmp_extra}" "${out_file}" "${extra_file}" "${start_file}" "${stop_file}" >/dev/null 2>&1
 			return 1
 		fi
 	fi
 	fss_xray_inject_dialer_proxy_to_outbound_file "${out_file}" "proxy${first_hop}" || {
-		rm -f "${out_file}" "${extra_file}" >/dev/null 2>&1
+		rm -f "${out_file}" "${extra_file}" "${start_file}" "${stop_file}" >/dev/null 2>&1
 		return 1
 	}
 	return 0

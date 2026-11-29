@@ -8798,7 +8798,7 @@ function getNodeCtx() {
 
 	ctx.basic_server_on = ctx.ss_on || ctx.ssr_on || (ctx.v2ray_on && ctx.v_json_off) || (ctx.xray_on && ctx.x_json_off) || ctx.trojan_on;
 	ctx.basic_pass_on = ctx.ss_on || ctx.ssr_on;
-	ctx.chain_proxy_on = (ctx.ss_on && getFieldValue("ss_node_table_ss_obfs") != "tls") || ctx.v2ray_on || ctx.xray_on || ctx.trojan_on || ctx.hy2_on;
+	ctx.chain_proxy_on = (ctx.ss_on && getFieldValue("ss_node_table_ss_obfs") != "tls") || ctx.v2ray_on || ctx.xray_on || ctx.trojan_on || ctx.hy2_on || (getFieldValue("ss_node_table_dialer_proxy") != "");
 	return ctx;
 }
 function applyNodeVisibility() {
@@ -9014,7 +9014,7 @@ function verifyFields(r) {
 		hy2_obfs_on: hy2_on && E("ss_basic_hy2_obfs").value != "0",
 		hy2_ai_off: hy2_ai_off,
 		hy2_ai_on: hy2_ai_on,
-		chain_proxy_on: (ss_on && getFieldValue("ss_basic_ss_obfs") != "tls") || v2ray_on || xray_on || trojan_on || hy2_on
+		chain_proxy_on: (ss_on && getFieldValue("ss_basic_ss_obfs") != "tls") || v2ray_on || xray_on || trojan_on || hy2_on || (getFieldValue("ss_basic_dialer_proxy") != "")
 	};
 	applyVisibility("#table_basic", ctx);
 	if(v_grpc_on){

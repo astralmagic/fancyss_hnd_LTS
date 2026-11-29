@@ -5012,6 +5012,7 @@ creat_vmess_json() {
 	if [ -z "${WEB_ACTION}" ]; then
 		if [ -n "${WAN_ACTION}" ] && [ -s "${VMESS_CONFIG_FILE}" ]; then
 			echo_date "检测到网络拨号/开机触发启动，不创建vmess配置文件，使用上次的配置文件！"
+			record_chain_bypass_addrs_from_config "${VMESS_CONFIG_FILE}"
 			return 0
 		fi
 	else
@@ -5407,6 +5408,7 @@ creat_xray_ss_json() {
 		if [ -n "${WAN_ACTION}" ] && [ -s "${SS_CONFIG_FILE}" ] && { [ "${ss_basic_ss_obfs}" != "tls" ] || [ -x "/koolshare/ss/start-obfs.sh" ]; }; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
 			start_ss_obfs_helper
+			record_chain_bypass_addrs_from_config "${SS_CONFIG_FILE}"
 			return 0
 		fi
 	else
@@ -5576,6 +5578,7 @@ creat_vless_json() {
 	if [ -z "${WEB_ACTION}" ]; then
 		if [ -n "${WAN_ACTION}" ] && [ -s "${VLESS_CONFIG_FILE}" ]; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
+			record_chain_bypass_addrs_from_config "${VLESS_CONFIG_FILE}"
 			return 0
 		fi
 	else
@@ -6102,6 +6105,7 @@ creat_trojan_json(){
 	if [ -z "${WEB_ACTION}" ]; then
 		if [ -n "${WAN_ACTION}" ] && [ -s "${TROJAN_CONFIG_FILE}" ]; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
+			record_chain_bypass_addrs_from_config "${TROJAN_CONFIG_FILE}"
 			return 0
 		fi
 	else
@@ -6238,6 +6242,7 @@ creat_hy2_json(){
 	if [ -z "${WEB_ACTION}" ]; then
 		if [ -n "${WAN_ACTION}" ] && [ -s "${HY2_CONFIG_FILE}" ]; then
 			echo_date "检测到网络拨号/开机触发启动，不创建$(__get_type_abbr_name)配置文件，使用上次的配置文件！"
+			record_chain_bypass_addrs_from_config "${HY2_CONFIG_FILE}"
 			return 0
 		fi
 	else

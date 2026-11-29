@@ -1004,11 +1004,21 @@ $("${jq_bin}" -c '.[]?' "${extra_file}" 2>/dev/null)
 EOF
 }
 
+wt_purge_invalid_chain_cache_node() {
+	local node_id="$1"
+	[ -n "${node_id}" ] || return 0
+	rm -f \
+		"${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_outbounds.json" \
+		"${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json" \
+		"${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_start.sh" \
+		"${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_stop.sh" \
+		"${FSS_WEBTEST_CACHE_META_DIR}/${node_id}.meta" >/dev/null 2>&1
+}
+
 wt_postprocess_chain_cache_node() {
 	local node_id="$1"
 	local cache_out="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_outbounds.json"
 	local cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
-	local hops=""
 	local first_hop=""
 	local dp_tag=""
 	local node_type=""
@@ -1016,68 +1026,94 @@ wt_postprocess_chain_cache_node() {
 	local raw_file=""
 
 	[ -n "${node_id}" ] || return 0
-	type fss_node_needs_chain_processing >/dev/null 2>&1 || return 0
-	if ! fss_node_needs_chain_processing "${node_id}"; then
-		return 0
+	type fss_chain_resolve_node_hops >/dev/null 2>&1 || return 0
+	if ! fss_chain_resolve_node_hops "${node_id}" >/dev/null 2>&1; then
+		wt_purge_invalid_chain_cache_node "${node_id}"
+		return 1
 	fi
-	dp_tag=""
-	fss_node_get_dialer_proxy_meta "${node_id}" >/dev/null 2>&1 || return 1
-	if [ -n "${FSS_NODE_DIALER_PROXY}" ] || [ "${FSS_NODE_DIALER_PROXY_UNRESOLVED}" = "1" ]; then
-		if ! hops="$(fss_chain_resolve_node_hops "${node_id}" 2>/dev/null)"; then
-			rm -f "${cache_out}" "${cache_extra}" >/dev/null 2>&1
-			return 1
-		fi
-		first_hop="$(printf '%s\n' "${hops}" | sed -n '2p')"
-		[ -n "${first_hop}" ] && dp_tag="proxy${first_hop}"
-	fi
+	first_hop="$(printf '%s\n' "${FSS_CHAIN_RESOLVED_HOPS}" | sed -n '2p')"
+	dp_tag="${first_hop:+proxy${first_hop}}"
+
 	if fss_node_has_custom_multi_outbounds "${node_id}"; then
-		node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || return 1
+		node_type="$(fss_get_node_field_plain "${node_id}" "type" 2>/dev/null)" || {
+			wt_purge_invalid_chain_cache_node "${node_id}"
+			return 1
+		}
 		if [ "${node_type}" = "3" ]; then
-			raw_json="$(fss_get_node_field_plain "${node_id}" "v2ray_json" 2>/dev/null)" || return 1
+			raw_json="$(fss_get_node_field_plain "${node_id}" "v2ray_json" 2>/dev/null)" || {
+				wt_purge_invalid_chain_cache_node "${node_id}"
+				return 1
+			}
 		else
-			raw_json="$(fss_get_node_field_plain "${node_id}" "xray_json" 2>/dev/null)" || return 1
+			raw_json="$(fss_get_node_field_plain "${node_id}" "xray_json" 2>/dev/null)" || {
+				wt_purge_invalid_chain_cache_node "${node_id}"
+				return 1
+			}
 		fi
 		raw_file="${TMP2:-/tmp}/wt_chain_raw_${node_id}.$$.json"
-		printf '%s' "${raw_json}" > "${raw_file}" || return 1
+		printf '%s' "${raw_json}" > "${raw_file}" || {
+			wt_purge_invalid_chain_cache_node "${node_id}"
+			return 1
+		}
 		if ! fss_xray_json_extract_namespaced_outbounds "${raw_file}" "proxy${node_id}" "${cache_out}" "${cache_extra}" "${dp_tag}" ""; then
-			rm -f "${raw_file}" "${cache_out}" "${cache_extra}" >/dev/null 2>&1
+			rm -f "${raw_file}" >/dev/null 2>&1
+			wt_purge_invalid_chain_cache_node "${node_id}"
 			return 1
 		fi
 		rm -f "${raw_file}" >/dev/null 2>&1
+		return 0
 	elif [ -n "${dp_tag}" ]; then
-		[ -s "${cache_out}" ] || return 1
-		if ! fss_xray_inject_dialer_proxy_to_outbound_file "${cache_out}" "${dp_tag}"; then
-			rm -f "${cache_out}" "${cache_extra}" >/dev/null 2>&1
+		if [ ! -s "${cache_out}" ] || ! fss_xray_inject_dialer_proxy_to_outbound_file "${cache_out}" "${dp_tag}"; then
+			wt_purge_invalid_chain_cache_node "${node_id}"
 			return 1
 		fi
+		return 0
 	fi
 	return 0
 }
 
 wt_postprocess_chain_cache_all() {
 	local ids_file="${TMP2:-/tmp}/wt_chain_all_ids.$$"
+	local removed_file="${TMP2:-/tmp}/wt_chain_removed_ids.$$"
+	local index_tmp="${FSS_WEBTEST_CACHE_INDEX_FILE}.chain.$$"
 	local node_id=""
 	local touched="0"
 
-	type fss_node_needs_chain_processing >/dev/null 2>&1 || return 0
+	type fss_chain_resolve_node_hops >/dev/null 2>&1 || return 0
 	[ -d "${FSS_WEBTEST_CACHE_NODE_DIR}" ] || return 0
 	find "${FSS_WEBTEST_CACHE_NODE_DIR}" -maxdepth 1 -name '*_outbounds.json' 2>/dev/null | sed -n 's#^.*/\([0-9][0-9]*\)_outbounds\.json$#\1#p' > "${ids_file}"
 	[ -s "${ids_file}" ] || {
 		rm -f "${ids_file}" >/dev/null 2>&1
 		return 0
 	}
+	: > "${removed_file}"
 	while IFS= read -r node_id
 	do
 		[ -n "${node_id}" ] || continue
-		if fss_node_needs_chain_processing "${node_id}"; then
-			wt_postprocess_chain_cache_node "${node_id}" >/dev/null 2>&1 || true
-			touched="1"
+		if ! fss_node_needs_chain_processing "${node_id}"; then
+			if ! fss_chain_resolve_node_hops "${node_id}" >/dev/null 2>&1; then
+				wt_purge_invalid_chain_cache_node "${node_id}"
+				printf '%s\n' "${node_id}" >> "${removed_file}"
+				touched="1"
+			fi
+			continue
 		fi
+		if ! wt_postprocess_chain_cache_node "${node_id}" >/dev/null 2>&1; then
+			printf '%s\n' "${node_id}" >> "${removed_file}"
+		fi
+		touched="1"
 	done < "${ids_file}"
+	if [ -s "${removed_file}" ] && [ -s "${FSS_WEBTEST_CACHE_INDEX_FILE}" ]; then
+		awk -F '|' '
+			NR == FNR { bad[$1] = 1; next }
+			!($1 in bad) { print }
+		' "${removed_file}" "${FSS_WEBTEST_CACHE_INDEX_FILE}" > "${index_tmp}" 2>/dev/null && mv -f "${index_tmp}" "${FSS_WEBTEST_CACHE_INDEX_FILE}"
+		rm -f "${index_tmp}" >/dev/null 2>&1
+	fi
 	if [ "${touched}" = "1" ]; then
 		wt_webtest_cache_write_all_outbounds "${ids_file}" >/dev/null 2>&1 || true
 	fi
-	rm -f "${ids_file}" >/dev/null 2>&1
+	rm -f "${ids_file}" "${removed_file}" >/dev/null 2>&1
 	return 0
 }
 
@@ -1197,10 +1233,11 @@ wt_materialize_cached_nodes() {
 	[ -f "${WT_RESERVED_PORTS_FILE}" ] || : > "${WT_RESERVED_PORTS_FILE}"
 	: > "${out_file}"
 	if [ -s "${FSS_WEBTEST_CACHE_INDEX_FILE}" ]; then
+		local idx_tmp="${out_file}.idx.$$"
+		local idx_node="" idx_out="" idx_port=""
 		awk -F '|' \
 			-v cache_index="${FSS_WEBTEST_CACHE_INDEX_FILE}" \
-			-v cache_dir="${FSS_WEBTEST_CACHE_NODE_DIR}" \
-			-v reserved_file="${WT_RESERVED_PORTS_FILE}" '
+			-v cache_dir="${FSS_WEBTEST_CACHE_NODE_DIR}" '
 			FILENAME == cache_index {
 				cache_ok[$1] = 1
 				cache_port[$1] = $2
@@ -1208,26 +1245,31 @@ wt_materialize_cached_nodes() {
 			}
 			$1 != "" {
 				node_id = $1
-				if (!(node_id in cache_ok)) {
-					next
+				if (node_id in cache_ok) {
+					printf "%s|%s/%s_outbounds.json|%s\n", node_id, cache_dir, node_id, (node_id in cache_port ? cache_port[node_id] : "")
+				} else {
+					printf "%s||\n", node_id
 				}
-				start_port = (node_id in cache_port ? cache_port[node_id] : "")
-				if (start_port != "") {
-					print start_port >> reserved_file
-				}
-				printf "%s|%s/%s_outbounds.json|%s\n", node_id, cache_dir, node_id, start_port
-				count++
 			}
-			END {
-				exit(count > 0 ? 0 : 1)
-			}
-		' "${FSS_WEBTEST_CACHE_INDEX_FILE}" "${ids_file}" > "${out_file}" || true
+		' "${FSS_WEBTEST_CACHE_INDEX_FILE}" "${ids_file}" > "${idx_tmp}" 2>/dev/null || true
+		while IFS='|' read -r idx_node idx_out idx_port
+		do
+			[ -n "${idx_node}" ] || continue
+			if [ -n "${idx_out}" ] && [ -s "${idx_out}" ]; then
+				[ -n "${idx_port}" ] && printf '%s\n' "${idx_port}" >> "${WT_RESERVED_PORTS_FILE}"
+				printf '%s|%s|%s\n' "${idx_node}" "${idx_out}" "${idx_port}" >> "${out_file}"
+			else
+				wt_mark_failed_result "${idx_node}"
+			fi
+		done < "${idx_tmp}"
+		rm -f "${idx_tmp}" >/dev/null 2>&1
 		if [ -s "${out_file}" ]; then
 			sort -un "${WT_RESERVED_PORTS_FILE}" -o "${WT_RESERVED_PORTS_FILE}" 2>/dev/null
 			return 0
 		fi
 		: > "${out_file}"
 		: > "${WT_RESERVED_PORTS_FILE}"
+		return 1
 	fi
 	while IFS= read -r node_id
 	do
@@ -2852,6 +2894,7 @@ wt_ensure_webtest_cache_ready() {
 	fi
 	wt_webtest_cache_lock_acquire || return 1
 	if wt_webtest_cache_is_globally_fresh "${ids_file}"; then
+		wt_postprocess_chain_cache_all
 		wt_webtest_cache_lock_release
 		return 0
 	fi
@@ -3986,6 +4029,7 @@ warm_webtest_cache() {
 	start_ts=$(date +%s)
 	if [ "$(fss_detect_storage_schema)" = "2" ]; then
 		if wt_try_node_tool_webtest_cache_all; then
+			wt_postprocess_chain_cache_all
 			end_ts=$(date +%s)
 			duration=$((end_ts - start_ts))
 			scanned=$(wt_get_webtest_cache_xray_count 2>/dev/null)
