@@ -148,3 +148,109 @@ function exercise(schema) {
 
 exercise(1);
 exercise(2);
+
+function exerciseRuleIPv6() {
+    const fields = {
+        shunt_rule_source: 'netflix', shunt_rule_target: '22',
+        shunt_rule_ipv6_mode: 'inherit', shunt_rule_ipv6_node: '',
+    };
+    const identities = {'22': 'netflix-node', '27': 'reused-id', '29': 'ipv6-node'};
+    const ctx = vm.createContext({
+        $: Object.assign(selector => ({val: () => fields[selector.slice(1)]}), {extend: Object.assign}),
+        resolve_node_id: id => identities[id] ? id : '',
+        resolve_node_id_by_identity: identity => Object.keys(identities).find(id => identities[id] === identity) || '',
+        get_node_identity: id => identities[id] || '',
+        is_shunt_supported_node: id => !!identities[id],
+        is_shunt_direct_target: id => id === 'DIRECT',
+        is_shunt_reject_target: id => id === 'REJECT',
+        get_shunt_editor_selected_action: () => 'proxy',
+        shuntPresetMap: {netflix: {label: 'Netflix'}},
+        shuntRulesState: [],
+        layer: {close() {}},
+        render_shunt_rule_list() {},
+        setTimeout() {},
+        show_shunt_rule_restart_notice() {},
+        SHUNT_MAX_RULES: 16,
+        SHUNT_MAX_TARGETS: 2,
+        alert() {},
+    });
+    const functions = ['normalize_shunt_rule', 'save_shunt_rule_editor_state', 'check_shunt_rule_limits'];
+    for (const match of page.matchAll(/^function (\w+)\([^\n]*\)\s*\{[^]*?^\}/gm)) {
+        if (functions.includes(match[1])) vm.runInContext(match[0], ctx);
+    }
+    const old = {id: 'netflix', target_node_id: '22'};
+    assert.equal(ctx.normalize_shunt_rule(old, 1).ipv6_mode, 'inherit');
+    assert.equal(ctx.normalize_shunt_rule({...old, ipv6_mode: 'node',
+        ipv6_node_id: '27', ipv6_node_identity: 'ipv6-node'}, 1).ipv6_node_id, '29');
+    fields.shunt_rule_ipv6_mode = 'node';
+    assert.equal(ctx.save_shunt_rule_editor_state(old, '[]', 1), false);
+    fields.shunt_rule_ipv6_node = '29';
+    assert.equal(ctx.save_shunt_rule_editor_state(old, '[]', 1), true);
+    assert.equal(ctx.shuntRulesState[0].target_node_id, '22');
+    assert.equal(ctx.shuntRulesState[0].ipv6_node_id, '29');
+    assert.equal(ctx.shuntRulesState[0].ipv6_node_identity, 'ipv6-node');
+    assert.equal(ctx.check_shunt_rule_limits([...ctx.shuntRulesState, {target_node_id: '27'}]), false);
+    fields.shunt_rule_ipv6_mode = 'reject';
+    assert.equal(ctx.save_shunt_rule_editor_state(old, '[]', 1), true);
+    assert.equal(ctx.shuntRulesState[0].ipv6_mode, 'reject');
+    assert.equal(ctx.shuntRulesState[0].ipv6_node_id, '');
+    assert.equal(ctx.shuntRulesState[0].target_node_id, '22');
+
+    // Verify modal HTML placement: custom preset manager must not reference rule `editing`,
+    // and shunt rule editor must render the IPv6 mode + node selectors.
+    const opened = [];
+    const editorCtx = vm.createContext({
+        $: Object.assign(selector => ({width: () => 1024}), {extend: Object.assign}),
+        window: {},
+        shuntCustomPresetLayerIndex: null,
+        shuntRuleEditorLayerIndex: null,
+        confs: {'22': {name: 'N22'}, '27': {name: 'N27'}, '29': {name: 'N29'}},
+        shuntRulesState: [{id: 'r1', enabled: '1', source: 'builtin', preset: 'netflix',
+            target_node_id: '22', ipv6_mode: 'node', ipv6_node_id: '29', ipv6_node_identity: 'ipv6-node'}],
+        resolve_node_id: id => identities[id] ? id : '',
+        resolve_node_id_by_identity: identity => Object.keys(identities).find(id => identities[id] === identity) || '',
+        get_node_identity: id => identities[id] || '',
+        is_shunt_supported_node: id => id === '22' || id === '29',
+        is_shunt_direct_target: id => id === 'DIRECT',
+        is_shunt_reject_target: id => id === 'REJECT',
+        get_default_shunt_source_value: () => 'netflix',
+        get_shunt_action_from_target: () => 'proxy',
+        get_shunt_preset_policy: () => 'proxy',
+        get_shunt_rule_meta: () => ({label: 'Netflix', kindLabel: '内置', countText: '1', isCustom: false}),
+        get_shunt_rule_detail_text: () => 'detail',
+        get_shunt_target_node_label: id => 'Node-' + id,
+        render_shunt_custom_preset_select: () => '<select id="shunt_custom_select"></select>',
+        render_shunt_source_select: () => '<select id="shunt_rule_source"></select>',
+        render_shunt_action_selector: () => '<select id="shunt_rule_action"></select>',
+        render_shunt_target_select: (val, _opt, id) => `<select id="${id}" data-val="${val}"></select>`,
+        render_shunt_rule_editor_preview: () => '',
+        render_shunt_latency_chip: () => '',
+        render_shunt_usage_chip: () => '',
+        render_shunt_flow_link: () => '',
+        render_shunt_metric_chip: (label, val) => `[${label}:${val}]`,
+        htmlEscape: s => String(s || ''),
+        close_shunt_hint() {},
+        close_shunt_rule_editor() {},
+        layer: {open: opts => opened.push(opts), close() {}},
+    });
+    const modalFns = ['normalize_shunt_rule', 'open_shunt_custom_presets_manager',
+        'open_shunt_rule_editor', 'render_shunt_rule_card'];
+    for (const match of page.matchAll(/^function (\w+)\([^\n]*\)\s*\{[^]*?^\}/gm)) {
+        if (modalFns.includes(match[1])) vm.runInContext(match[0], editorCtx);
+    }
+    editorCtx.open_shunt_custom_presets_manager();
+    assert.equal(opened.length, 1);
+    assert.ok(!opened[0].content.includes('shunt_rule_ipv6_mode'), 'custom preset modal must not include rule IPv6 controls');
+    editorCtx.open_shunt_rule_editor('r1');
+    assert.equal(opened.length, 2);
+    assert.ok(opened[1].content.includes('id="shunt_rule_ipv6_mode"'));
+    assert.ok(opened[1].content.includes('id="shunt_rule_ipv6_node_row"'));
+    assert.ok(opened[1].content.includes('id="shunt_rule_ipv6_node" data-val="29"'));
+    const unsupportedCard = editorCtx.render_shunt_rule_card({
+        id: 'r2', enabled: '1', source: 'builtin', preset: 'netflix',
+        target_node_id: '22', ipv6_mode: 'node', ipv6_node_id: '27',
+    }, 1);
+    assert.ok(unsupportedCard.includes('[IPv6:节点不可用，拦截]'));
+}
+
+exerciseRuleIPv6();

@@ -33,7 +33,8 @@ class ReloadReviewTests(unittest.TestCase):
         # Unlike a stub returning 1, load_iptables/detect_running_status can exit
         # the whole ssconfig process through close_in_five.
         base = functions(ROOT / "fancyss/scripts/ss_base.sh", "close_in_five", "detect_running_status")
-        backend = functions(SSCONFIG_PATH, "reload_scopes", "restore_firewall_ipv6_mode", "reload_iptables_only",
+        backend = functions(SSCONFIG_PATH, "reload_scopes", "ipv6_rule_policy_requires_restart",
+                            "restore_firewall_ipv6_mode", "reload_iptables_only",
                             "load_iptables", "reload_dnsmasq_only")
         common = """
 ss_basic_status=1
@@ -53,7 +54,7 @@ iptables() { echo 'active nat rule'; }
 _start_iptables() { return 1; }
 create_dnsmasq_conf() { :; }
 restart_dnsmasq() { detect_running_status dnsmasq; }
-pidof() { :; }
+pidof() { return 1; }
 usleep() { :; }
 sleep() { :; }
 dbus() { echo DBUS_MUTATED; }

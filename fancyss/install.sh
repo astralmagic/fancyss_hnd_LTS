@@ -1618,6 +1618,7 @@ install_now(){
 	rm -rf /koolshare/bin/dns2socks
 	rm -rf /koolshare/bin/kcptun
 	rm -rf /koolshare/bin/chinadns-ng
+	rm -rf /koolshare/bin/fss-dns-filter
 	rm -rf /koolshare/bin/xray
 	rm -rf /koolshare/bin/curl-fancyss
 	rm -rf /koolshare/bin/hysteria2

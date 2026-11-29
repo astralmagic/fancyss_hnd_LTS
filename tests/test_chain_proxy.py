@@ -1,8 +1,11 @@
 import base64
 import json
 import os
+import platform
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -302,6 +305,7 @@ printf 'BYPASS=%s\\n' "${{FSS_CHAIN_EXTRA_BYPASS_IPS}}"
                 "fss_shunt_emit_extra_outbounds_file",
                 "fss_shunt_emit_outbounds_json",
                 "fss_shunt_postprocess_chain_outbounds",
+                "fss_shunt_prepare_target_chains",
                 "fss_shunt_prepare_outbound_cache",
                 "fss_shunt_prune_runtime_targets_by_cache",
             ])
@@ -1171,6 +1175,56 @@ cat "$DIR/map"
             "CycleGroupExit\tGroupB\tgroup",
         ])
 
+    def test_real_clash_import_binds_quoted_keys_and_indented_sections(self):
+        binary = os.environ.get("FSS_TEST_SUB_TOOL") or shutil.which("sub-tool")
+        if not binary:
+            if platform.system() != "Linux" or platform.machine() not in ("x86_64", "aarch64"):
+                self.skipTest("Set FSS_TEST_SUB_TOOL to a native sub-tool binary")
+            binary = ROOT / "binaries/sub-tool" / f"sub-tool-v0.1.18-linux-{platform.machine()}"
+        (self.work / "sub-tool").symlink_to(Path(binary).resolve())
+        relay = "  - {name: Relay, type: trojan, server: relay.example, port: 443, password: test}"
+        flow = "  - {name: Exit, type: trojan, server: exit.example, port: 443, password: test, %s: Relay}"
+        block = textwrap.dedent("""\
+            proxies:
+              -
+                  name: Exit
+                  type: trojan
+                  server: exit.example
+                  port: 443
+                  password: test
+                  'dialer-proxy': Relay
+            """) + relay
+        funcs = ["pick_sub_tool", "sub_keyword_patterns_can_use_tool", "sub_find_local_source_file",
+                 "sub_get_effective_sub_ai", "sub_get_effective_hy2_context",
+                 "sub_try_parse_uri_lines_with_tool", "sub_normalize_clash_yaml_bare_dash_items",
+                 "sub_extract_clash_dialer_proxy_map", "sub_annotate_parsed_nodes_with_clash_dialer",
+                 "sub_after_nodes_written", "sub_bind_clash_dialer_proxies_in_schema2"]
+        for case, payload in {
+            "quoted flow key": "\n".join(["proxies:", flow % '"dialer-proxy"', relay]),
+            "indented document": textwrap.indent("\n".join(["proxies:", flow % "dialer-proxy", relay]), "  "),
+            "indented bare dash and quoted block key": textwrap.indent(block, "  "),
+        }.items():
+            with self.subTest(case=case):
+                (self.work / "source.yaml").write_text(payload + "\n")
+                result = self.run_shell({}, [(SUBSCRIBE_PATH, funcs)], """
+PATH="$DIR:$PATH"
+SUB_MODE=1
+SUB_KEEP_INFO_NODE=0
+sub_try_parse_uri_lines_with_tool "$DIR/source.yaml" "$DIR/rows" review yaml_import full
+# Store the actual parser output in the fixture DBus with assigned node IDs.
+test "$(jq -sr 'map(.name) | join(",")' "$DIR/rows")" = Exit,Relay
+dbus set "fss_node_order=1,2"
+for id in 1 2; do
+    row="$(sed -n "${id}p" "$DIR/rows" | jq -c --arg id "$id" '. + {_id:$id, _schema:2}')"
+    dbus set "fss_node_$id=$(fss_b64_encode "$row")"
+done
+sub_run_reference_postwrite_steps() { :; }
+sub_run_cache_postwrite_steps() { :; }
+sub_after_nodes_written "$DIR/rows"
+fss_chain_resolve_node_hops 1 | paste -sd, -
+""")
+                self.assertEqual(result.splitlines()[-1], "1,2")
+
     def test_upgrade_invalidates_legacy_schema2_parsed_subscription_cache(self):
         cache_dir = self.work / "parsed_cache"
         cache_dir.mkdir()
@@ -1195,7 +1249,7 @@ cat "$DIR/map"
             line for line in SUBSCRIBE_PATH.read_text(encoding="utf-8").splitlines()
             if line.startswith("SUB_PARSED_CACHE_META_SCHEMA=")
         ][0]
-        self.assertEqual(schema_line, 'SUB_PARSED_CACHE_META_SCHEMA="3"')
+        self.assertGreater(int(schema_line.split("=")[1].strip('"')), 3)
         self.run_shell({}, [(SUBSCRIBE_PATH, [
             "sub_get_parsed_cache_file",
             "sub_get_parsed_cache_meta_file",
@@ -1216,12 +1270,15 @@ HY2_CG_OPT="0"
 sub_get_effective_sub_ai() {{ echo "0"; }}
 sub_get_effective_hy2_context() {{ printf '\\n\\n0\\n0\\n'; }}
 sub_get_airport_mapping_signature() {{ echo "sig1"; }}
-# Legacy schema_version=2 cache must be rejected on upgrade
-if sub_parsed_cache_meta_matches "{sub_hash}"; then exit 1; fi
-if sub_restore_from_parsed_cache "{sub_hash}" "abcd" "1" "clash-yaml" ""; then exit 1; fi
-# Schema_version=3 cache with matching parameters is accepted
-sed 's/^schema_version=2$/schema_version=3/' "{cache_dir}/sub_{sub_hash}.meta" > "{cache_dir}/sub_{sub_hash}.meta.new"
-mv -f "{cache_dir}/sub_{sub_hash}.meta.new" "{cache_dir}/sub_{sub_hash}.meta"
+# Both the pre-chain cache and v3 records missing quoted or indented bindings must reparse.
+for legacy in 2 3; do
+    sed "s/^schema_version=.*/schema_version=$legacy/" "{cache_dir}/sub_{sub_hash}.meta" > "$DIR/meta"
+    mv "$DIR/meta" "{cache_dir}/sub_{sub_hash}.meta"
+    if sub_parsed_cache_meta_matches "{sub_hash}"; then exit 1; fi
+    if sub_restore_from_parsed_cache "{sub_hash}" "abcd" "1" "clash-yaml" ""; then exit 1; fi
+done
+sed "s/^schema_version=.*/schema_version=$SUB_PARSED_CACHE_META_SCHEMA/" "{cache_dir}/sub_{sub_hash}.meta" > "$DIR/meta"
+mv "$DIR/meta" "{cache_dir}/sub_{sub_hash}.meta"
 sub_parsed_cache_meta_matches "{sub_hash}"
 """)
 

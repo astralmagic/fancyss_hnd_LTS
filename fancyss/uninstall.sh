@@ -90,6 +90,7 @@ rm -rf /koolshare/bin/rss-local
 rm -rf /koolshare/bin/obfs-local
 rm -rf /koolshare/bin/kcptun
 rm -rf /koolshare/bin/chinadns-ng
+rm -rf /koolshare/bin/fss-dns-filter
 rm -rf /koolshare/bin/smartdns
 rm -rf /koolshare/bin/speederv1
 rm -rf /koolshare/bin/speederv2

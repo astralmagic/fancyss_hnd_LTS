@@ -24,7 +24,7 @@ SUB_RAW_CACHE_DIR="/koolshare/configs/fancyss/subscribe_cache/raw"
 SUB_PARSED_CACHE_DIR="/koolshare/configs/fancyss/subscribe_cache/parsed"
 # 订阅缓存的 raw / parsed / meta 都放在持久化目录。
 # 每次调整 meta 结构或缓存判定语义时，递增 schema 即可触发重建。
-SUB_PARSED_CACHE_META_SCHEMA="3"
+SUB_PARSED_CACHE_META_SCHEMA="4"
 SUB_STORAGE_SCHEMA=""
 SUB_SCHEMA2_NATIVE_INITIALIZED=0
 NODES_SEQ=""
@@ -3937,6 +3937,37 @@ sub_apply_shunt_reference_rewrite(){
 			[ "${target_changed}" = "1" ] && changed_rules=$((changed_rules + 1))
 			[ "${identity_changed}" = "1" ] && synced_identities=$((synced_identities + 1))
 		fi
+		if [ "$(printf '%s' "${new_line}" | jq -r '.ipv6_mode // empty')" = "node" ]; then
+			ipv6_target="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_id // empty')"
+			ipv6_identity="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_identity // empty')"
+			mapped_target="$(sub_resolve_reference_new_id "${ipv6_target}" "${ipv6_identity}" strict 2>/dev/null)" || mapped_target=""
+			if [ -n "${mapped_target}" ]; then
+				mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)" || mapped_identity=""
+				[ -n "${mapped_identity}" ] || mapped_identity="${ipv6_identity}"
+			else
+				mapped_identity="${ipv6_identity}"
+				if [ -n "${ipv6_target}${ipv6_identity}" ]; then
+					echo_date "🧭分流规则 IPv6 节点已失效：【${label}】未能解析新 IPv6 节点，将按拦截处理。"
+					sub_reference_notice_add \
+						"shunt_rule_ipv6" \
+						"分流规则 IPv6 节点已失效" \
+						"节点分流规则【${label}】指定的 IPv6 节点已无法恢复，运行时将拦截该规则的 IPv6 流量，请进入节点分流页面重新选择。" \
+						"${ipv6_target}" \
+						"" \
+						"missing"
+					unresolved=$((unresolved + 1))
+				fi
+			fi
+			if [ "${mapped_target}|${mapped_identity}" != "${ipv6_target}|${ipv6_identity}" ]; then
+				new_line="$(printf '%s' "${new_line}" | jq -c --arg target "${mapped_target}" --arg identity "${mapped_identity}" '.ipv6_node_id = $target | .ipv6_node_identity = $identity')" || {
+					rm -f "${rules_file}" "${updated_rules_file}"
+					return 1
+				}
+				if [ -n "${mapped_target}" ]; then
+					changed_rules=$((changed_rules + 1))
+				fi
+			fi
+		fi
 		printf '%s\n' "${new_line}" >> "${updated_rules_file}"
 	done < "${rules_file}"
 	new_json="$(jq -s -c '.' "${updated_rules_file}" 2>/dev/null)"
@@ -3992,6 +4023,10 @@ sub_normalize_clash_yaml_bare_dash_items(){
 			sub(/\r$/, "", raw)
 			tr = trim(raw)
 			ind = line_indent(raw)
+			if (!have_root && tr != "" && tr !~ /^(#|%|---([ \t]|$)|\.\.\.([ \t]|$))/) {
+				root_indent = ind
+				have_root = 1
+			}
 
 			if (pending_dash) {
 				if (tr == "" || substr(tr, 1, 1) == "#") {
@@ -4019,7 +4054,7 @@ sub_normalize_clash_yaml_bare_dash_items(){
 				block_parent_indent = -1
 			}
 
-			if (ind == 0 && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
+			if (have_root && ind == root_indent && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
 				in_proxies = (tr ~ /^proxies[ \t]*:/) ? 1 : 0
 				block_shift = 0
 				block_parent_indent = -1
@@ -4168,7 +4203,7 @@ sub_extract_clash_dialer_proxy_map(){
 					tok = trim(tok)
 					colon_pos = index(tok, ":")
 					if (colon_pos > 1) {
-						k = trim(substr(tok, 1, colon_pos - 1))
+						k = unquote(substr(tok, 1, colon_pos - 1))
 						v = trim(substr(tok, colon_pos + 1))
 						out[k] = v
 					}
@@ -4247,9 +4282,13 @@ sub_extract_clash_dialer_proxy_map(){
 			tr = trim(strip_yaml_comment(raw))
 			if (tr == "") next
 			ind = line_indent(raw)
+			if (!have_root && tr != "" && tr !~ /^(#|%|---([ \t]|$)|\.\.\.([ \t]|$))/) {
+				root_indent = ind
+				have_root = 1
+			}
 
 			# Top-level section switch
-			if (ind == 0 && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
+			if (have_root && ind == root_indent && tr ~ /^[A-Za-z0-9_-]+[ \t]*:/) {
 				flush_proxy()
 				flush_group()
 				if (tr ~ /^proxies[ \t]*:/) {
@@ -4282,7 +4321,7 @@ sub_extract_clash_dialer_proxy_map(){
 						} else {
 							cpos = index(rest, ":")
 							if (cpos > 1) {
-								k = trim(substr(rest, 1, cpos - 1))
+								k = unquote(substr(rest, 1, cpos - 1))
 								v = trim(substr(rest, cpos + 1))
 								if (k == "name") cur_p_name = unquote(v)
 								else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
@@ -4293,7 +4332,7 @@ sub_extract_clash_dialer_proxy_map(){
 					if (field_indent < 0) field_indent = ind
 					cpos = index(tr, ":")
 					if (cpos > 1) {
-						k = trim(substr(tr, 1, cpos - 1))
+						k = unquote(substr(tr, 1, cpos - 1))
 						v = trim(substr(tr, cpos + 1))
 						if (k == "name" && cur_p_name == "") cur_p_name = unquote(v)
 						else if (k == "dialer-proxy") cur_p_dialer = unquote(v)
@@ -4315,7 +4354,7 @@ sub_extract_clash_dialer_proxy_map(){
 					} else {
 						cpos = index(rest, ":")
 						if (cpos > 1) {
-							k = trim(substr(rest, 1, cpos - 1))
+							k = unquote(substr(rest, 1, cpos - 1))
 							v = trim(substr(rest, cpos + 1))
 							if (k == "name") cur_g_name = unquote(v)
 						}
@@ -4326,7 +4365,7 @@ sub_extract_clash_dialer_proxy_map(){
 					in_group_proxies = 0
 					cpos = index(tr, ":")
 					if (cpos > 1) {
-						k = trim(substr(tr, 1, cpos - 1))
+						k = unquote(substr(tr, 1, cpos - 1))
 						v = trim(substr(tr, cpos + 1))
 						if (k == "name" && cur_g_name == "") cur_g_name = unquote(v)
 						else if (k == "proxies") {
