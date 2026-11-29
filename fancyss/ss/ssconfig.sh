@@ -517,14 +517,14 @@ check_internet(){
 	# 预先检查先ipv6开关和ip地址，用于后面的DNS解析过滤
 	check_internet6_pre
 	
-	if [ "${ss_basic_nonetcheck}" == "1" ];then
+	if [ "${ss_basic_nonetcheck}" = "1" ];then
 		# 用户关闭了连通性检测
 		return 1
 	fi
 	
 	check_internet4
 
-	if [ "${INTERNET6}" == "1" ];then
+	if [ "${INTERNET6}" = "1" ];then
 		check_internet6
 	fi
 }
