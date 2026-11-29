@@ -386,6 +386,26 @@ check_time(){
 	fi
 }
 
+# 只选固件 WAN 对应的默认路由，避免通过 VPN 或局域网接口得到假阳性。
+ipv4_probe_wan_iface() {
+	local unit
+	{
+		for unit in 0 1; do
+			nvram get "wan${unit}_gw_ifname"
+			nvram get "wan${unit}_pppoe_ifname"
+			nvram get "wan${unit}_ifname"
+		done
+		ip -4 route show default 2>/dev/null
+	} | awk '
+		NF == 1 { wan[$1] = 1; next }
+		$1 == "default" {
+			for (i = 2; i < NF; i++) {
+				if ($i == "dev" && ($(i+1) in wan)) { print $(i+1); exit }
+			}
+		}
+	'
+}
+
 check_internet4(){
 	# 开启插件之前必须检查网络，如果网络不通，则插件不予开启
 	# 考虑到本插件可能的国外环境用户，最后添加8.8.8.8的检测
@@ -412,13 +432,33 @@ check_internet4(){
 	fi
 	if [ -n "${PING4_RET}" ];then
 		echo_date "✅️ 检测到路由器可以正常访问ipv4公网，检测源：${PING4_SRC}，延迟：${PING4_RET} ms，继续！"
-	else
-		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		echo_date "+               检测到路由器无法正常访问ipv4公网！                     +"
-		echo_date "+                 请配置好你的路由器网络后重试！                     +"
-		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-		close_in_five flag
+		return 0
 	fi
+
+	echo_date "IPv4 ping 检测均未收到回应，尝试 WAN 直连 HTTP 204 检测..."
+	local wan_iface url status rc
+	wan_iface=$(ipv4_probe_wan_iface)
+	if [ -n "${wan_iface}" ]; then
+		for url in http://connectivitycheck.platform.hicloud.com/generate_204 http://connect.rom.miui.com/generate_204; do
+			# -q 禁用 curlrc，保持 IPv4 直连，不跟随门户重定向。
+			rc=0
+			status=$(run curl-fancyss -q -4 -s --noproxy '*' --interface "if!${wan_iface}" \
+				--connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' "${url}") || rc=$?
+			if [ "${rc}" = "0" ] && [ "${status}" = "204" ]; then
+				echo_date "✅️ IPv4 HTTP 检测通过（${wan_iface}，${url}，HTTP 204），继续！"
+				return 0
+			fi
+			echo_date "IPv4 HTTP 检测失败（${wan_iface}，${url}，curl=${rc}，HTTP=${status:-000}）。"
+		done
+	else
+		echo_date "未找到 IPv4 WAN 默认路由，无法执行 HTTP 检测。"
+	fi
+
+	echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
+	echo_date "+               检测到路由器无法正常访问ipv4公网！                     +"
+	echo_date "+                 请配置好你的路由器网络后重试！                     +"
+	echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
+	close_in_five flag
 }
 
 check_internet6(){
