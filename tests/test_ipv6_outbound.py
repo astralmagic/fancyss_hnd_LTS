@@ -657,6 +657,9 @@ ss_basic_proxy_ipv6_node_identity=disappeared
             subprocess.run(["sh", "-ec", code + script], check=True,
                            env=dict(os.environ, SUB_NODE_TOOL_PLAN_FILE_CURRENT=str(plan)))
 
+    def test_global_proxy_form_save(self):
+        subprocess.run(["node", str(ROOT / "tests/proxy_form_save.js")], check=True, cwd=ROOT)
+
     def test_ui_and_hint_wired(self):
         asp = ASP_PATH.read_text(encoding="utf-8")
         menu = MENU_JS_PATH.read_text(encoding="utf-8")
