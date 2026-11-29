@@ -1214,7 +1214,7 @@ get_avail_ports(){
 
 kill_used_port(){
 	# ports will be used in fancyss
-	local ports="3333 3334 23456 7913 1051 1052 2051 2052 2055 2056 1091 1092 1093"
+	local ports="3333 3334 23456 7913 7914 1051 1052 2051 2052 2055 2056 1091 1092 1093"
 	local relay_port
 	local relay_port_base="${SMARTDNS_RELAY_PORT_BASE}"
 	local relay_port_max="${SMARTDNS_RELAY_PORT_MAX}"

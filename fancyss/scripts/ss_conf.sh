@@ -131,6 +131,9 @@ backup_tar(){
 		cp /koolshare/bin/dns_cache_mgr ${TARGET_FOLDER}/bin/
 	fi
 	cp /koolshare/bin/chinadns-ng ${TARGET_FOLDER}/bin/
+	if [ -x "/koolshare/bin/fss-dns-filter" ];then
+		cp /koolshare/bin/fss-dns-filter ${TARGET_FOLDER}/bin/
+	fi
 	cp /koolshare/bin/sponge ${TARGET_FOLDER}/bin/
 	cp /koolshare/bin/jq ${TARGET_FOLDER}/bin/
 	cp /koolshare/bin/xray ${TARGET_FOLDER}/bin/

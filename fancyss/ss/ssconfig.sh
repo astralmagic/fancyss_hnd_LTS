@@ -102,7 +102,7 @@ fss_shunt_ipv6_rule_server_addrs() {
 		if __valid_ip_silent "${addr}"; then
 			printf '%s\n' "${addr}"
 		fi
-	done
+	done | awk 'NF && !seen[$0]++'
 }
 
 add_wan_bypass_ips_to_ignlist() {
@@ -2238,7 +2238,7 @@ reconcile_fail_closed_ipsets() {
 		echo "create ignlist nethash -exist"
 		echo "create ignlist_fc_tmp nethash -exist"
 		echo "flush ignlist_fc_tmp"
-		for ip in $(fss_static_ignlist_v4; printf '%s\n' "$rule_exit_addrs" | grep -v ':'); do
+		for ip in $({ fss_static_ignlist_v4; printf '%s\n' "$rule_exit_addrs" | grep -v ':' || true; } | awk 'NF && !seen[$0]++'); do
 			echo "add ignlist_fc_tmp ${ip}"
 		done
 		echo "swap ignlist ignlist_fc_tmp"
@@ -2247,7 +2247,7 @@ reconcile_fail_closed_ipsets() {
 		echo "create ignlist6 nethash family inet6 -exist"
 		echo "create ignlist6_fc_tmp nethash family inet6 -exist"
 		echo "flush ignlist6_fc_tmp"
-		for ip in $(fss_static_ignlist_v6; printf '%s\n' "$rule_exit_addrs" | grep ':'); do
+		for ip in $({ fss_static_ignlist_v6; printf '%s\n' "$rule_exit_addrs" | grep ':' || true; } | awk 'NF && !seen[$0]++'); do
 			echo "add ignlist6_fc_tmp ${ip}"
 		done
 		echo "swap ignlist6 ignlist6_fc_tmp"
@@ -2297,7 +2297,7 @@ reconcile_fail_closed_ipsets() {
 		fi
 
 		echo "COMMIT"
-	} | ipset -R >/dev/null 2>&1; then
+	} | ipset -R -! >/dev/null 2>&1; then
 		rm -rf "${tmp_dir}" >/dev/null 2>&1 || true
 		return 1
 	fi
@@ -8947,9 +8947,11 @@ apply_ss() {
 		return 1
 	}
 	refresh_runtime_context
-	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ] &&
-		{ [ "${ss_basic_proxy_ipv6_outbound}" != "direct" ] || [ "${ss_basic_mode}" = "7" ]; } &&
-		! ip6tables -t filter -L FORWARD >/dev/null 2>&1; then
+	if [ "${ss_basic_proxy_ipv6:-0}" = "1" ] && {
+		{ [ "${ss_basic_proxy_ipv6_outbound:-follow}" != "follow" ] &&
+			{ [ "${ss_basic_proxy_ipv6_outbound}" != "direct" ] || [ "${ss_basic_mode}" = "7" ]; }; } ||
+		{ type ipv6_proxy_has_rule_policy >/dev/null 2>&1 && ipv6_proxy_has_rule_policy; }
+	} && ! ip6tables -t filter -L FORWARD >/dev/null 2>&1; then
 		echo_date "IPv6 filter 表不可用，保留当前服务和出口配置，中止启动。"
 		return 1
 	fi

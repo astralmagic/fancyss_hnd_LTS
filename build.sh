@@ -386,9 +386,9 @@ build_shunt_dns_filter() {
 	if [ -z "${FSS_DNS_FILTER_GO:-}" ]; then
 		FSS_DNS_FILTER_GO="$("${CURR_PATH}/scripts/ensure_local_go.sh")" || return 1
 	fi
-	CGO_ENABLED=0 GOOS=linux GOARCH="${go_arch}" GOARM="${go_arm}" GOTOOLCHAIN=local \
+	GO111MODULE=off CGO_ENABLED=0 GOOS=linux GOARCH="${go_arch}" GOARM="${go_arm}" GOTOOLCHAIN=local \
 		"${FSS_DNS_FILTER_GO}" build -trimpath -ldflags '-s -w' \
-		-o "${CURR_PATH}/shadowsocks/bin/fss-dns-filter" "${CURR_PATH}/tool/fss-dns-filter/main.go"
+		-o "${CURR_PATH}/shadowsocks/bin/fss-dns-filter" "${CURR_PATH}/tool/fss-dns-filter"
 }
 
 gen_folder(){

@@ -2787,16 +2787,6 @@ function open_shunt_custom_presets_manager() {
 	html += '</div>';
 	html += '</div>';
 	html += '<div class="shunt-editor-row"><div class="shunt-editor-label">占用预估</div><div class="shunt-editor-control"><div id="shunt_custom_usage" class="shunt-editor-hint">loading...</div></div></div>';
-	html += '<div class="shunt-editor-row"><div class="shunt-editor-label">IPv6 出站</div><div class="shunt-editor-control">';
-	html += '<select id="shunt_rule_ipv6_mode" class="input_option">';
-	html += '<option value="inherit"' + (editing.ipv6_mode == "inherit" ? " selected" : "") + '>继承全局</option>';
-	html += '<option value="node"' + (editing.ipv6_mode == "node" ? " selected" : "") + '>指定节点</option>';
-	html += '<option value="reject"' + (editing.ipv6_mode == "reject" ? " selected" : "") + '>拒绝 IPv6</option></select>';
-	html += '<div class="shunt-editor-hint">启用 IPv6 透明代理后生效。拒绝 IPv6 时会过滤命中域名的 AAAA 记录，保留 A 记录。</div></div></div>';
-	html += '<div id="shunt_rule_ipv6_node_row" class="shunt-editor-row"' + (editing.ipv6_mode == "node" ? "" : ' style="display:none;"') + '>';
-	html += '<div class="shunt-editor-label">IPv6 节点</div><div class="shunt-editor-control">';
-	html += render_shunt_target_select(editing.ipv6_node_id, true, "shunt_rule_ipv6_node");
-	html += '</div></div>';
 	html += '<div class="shunt-editor-actions-tip">保存后会立即出现在“规则合集”下拉中；点击页面底部“提交”并重启插件后，规则集及引用它的节点分流规则才会正式生效。</div>';
 	html += '</div>';
 	if (shuntCustomPresetLayerIndex !== null && typeof layer != "undefined" && layer.close) {
@@ -3621,7 +3611,7 @@ function render_shunt_rule_card(rule, idx) {
 		html += render_shunt_usage_chip(rule.target_node_id, "shunt_usage_rule_" + rule.id);
 	}
 	if (rule.ipv6_mode == "node") {
-		html += render_shunt_metric_chip("IPv6", rule.ipv6_node_id ? get_shunt_target_node_label(rule.ipv6_node_id) : "节点不可用，拦截");
+		html += render_shunt_metric_chip("IPv6", (rule.ipv6_node_id && is_shunt_supported_node(rule.ipv6_node_id)) ? get_shunt_target_node_label(rule.ipv6_node_id) : "节点不可用，拦截");
 	} else if (rule.ipv6_mode == "reject") {
 		html += render_shunt_metric_chip("IPv6", "拒绝");
 	}
@@ -4013,6 +4003,16 @@ function open_shunt_rule_editor(ruleId, overrides) {
 	html += '<div class="shunt-editor-hint">规则按顺序匹配，命中后立即走对应节点出站。</div>';
 	html += '</div>';
 	html += '</div>';
+	html += '<div class="shunt-editor-row"><div class="shunt-editor-label">IPv6 出站</div><div class="shunt-editor-control">';
+	html += '<select id="shunt_rule_ipv6_mode" class="input_option">';
+	html += '<option value="inherit"' + (editing.ipv6_mode == "inherit" ? " selected" : "") + '>继承全局</option>';
+	html += '<option value="node"' + (editing.ipv6_mode == "node" ? " selected" : "") + '>指定节点</option>';
+	html += '<option value="reject"' + (editing.ipv6_mode == "reject" ? " selected" : "") + '>拒绝 IPv6</option></select>';
+	html += '<div class="shunt-editor-hint">启用 IPv6 透明代理后生效。拒绝 IPv6 时会过滤命中域名的 AAAA 记录，保留 A 记录。</div></div></div>';
+	html += '<div id="shunt_rule_ipv6_node_row" class="shunt-editor-row"' + (editing.ipv6_mode == "node" ? "" : ' style="display:none;"') + '>';
+	html += '<div class="shunt-editor-label">IPv6 节点</div><div class="shunt-editor-control">';
+	html += render_shunt_target_select(editing.ipv6_node_id, true, "shunt_rule_ipv6_node");
+	html += '</div></div>';
 	html += '<div class="shunt-editor-actions-tip">保存后会先更新当前页面中的规则草稿；点击页面底部“提交”并重启插件后，新的节点分流规则才会真正生效。</div>';
 	html += '</div>';
 	html += '<div class="shunt-editor-side"><div id="shunt_rule_preview" class="shunt-editor-preview">' + render_shunt_rule_editor_preview(sourceValue, editing.target_node_id, "", "") + '</div></div>';
@@ -4033,8 +4033,9 @@ function open_shunt_rule_editor(ruleId, overrides) {
 			position_shunt_rule_editor_layer(index);
 			toggle_shunt_editor_source_fields(sourceValue);
 			$("#shunt_rule_source,#shunt_rule_target").off(".shuntEditor").on("change.shuntEditor", refresh_shunt_rule_editor_preview);
-			$("#shunt_rule_ipv6_mode").on("change.shuntEditor", function() {
+			$("#shunt_rule_ipv6_mode").off(".shuntEditor").on("change.shuntEditor", function() {
 				$("#shunt_rule_ipv6_node_row").toggle(this.value == "node");
+				position_shunt_rule_editor_layer(index);
 			});
 			set_shunt_editor_action(actionValue, false);
 			layero.find(".layui-layer-btn0").attr("id", "shunt_rule_save").off("click").on("click", function(e) {

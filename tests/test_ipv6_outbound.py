@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -923,6 +924,286 @@ add_wan_bypass_ips_to_ignlist
         self.assertIn("拦截并回退 IPv4", menu)
         self.assertIn("直连放行（direct）", menu)
         self.assertIn("分流模式 IPv6 优先级", menu)
+
+    def test_reconcile_fail_closed_ipsets_dedupes_shared_ipv6_rule_server_ips(self):
+        fns = "\n\n".join(
+            extract_shell_function(SSCONFIG, fn)
+            for fn in [
+                "extract_xray_outbound_server_addr",
+                "fss_shunt_ipv6_rule_server_addrs",
+                "fss_white_domain_sig",
+                "fss_record_white_domain_baseline",
+                "reconcile_fail_closed_ipsets",
+            ]
+        )
+        fns += "\n" + extract_shell_function(ROOT / "fancyss/scripts/ss_base.sh", "__valid_ip_silent")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "outbounds"
+            out_dir.mkdir()
+            (out_dir / "9_outbounds.json").write_text(
+                json.dumps({"tag": "proxy9", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.9", "port": 443}]}}),
+                encoding="utf-8",
+            )
+            (out_dir / "10_outbounds.json").write_text(
+                json.dumps({"tag": "proxy10", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.9", "port": 8443}]}}),
+                encoding="utf-8",
+            )
+            (out_dir / "11_outbounds.json").write_text(
+                json.dumps({"tag": "proxy11", "protocol": "vless", "settings": {"vnext": [{"address": "2001:db8::9", "port": 443}]}}),
+                encoding="utf-8",
+            )
+            (out_dir / "12_outbounds.json").write_text(
+                json.dumps({"tag": "proxy12", "protocol": "vless", "settings": {"vnext": [{"address": "2001:db8::9", "port": 8443}]}}),
+                encoding="utf-8",
+            )
+            ipv6_file = root / "ipv6_rules.tsv"
+            ipv6_file.write_text("r1|9\nr2|10\nr3|11\nr4|12\n", encoding="utf-8")
+            captured = root / "restore.txt"
+            args_file = root / "ipset_args.txt"
+            white_dom = root / "white.txt"
+            white_dom.write_text("", encoding="utf-8")
+            script = f"""
+{fns}
+run() {{ "$@"; }}
+ss_basic_mode=7
+ss_basic_proxy_ipv6=1
+FSS_SHUNT_RUNTIME_IPV6_FILE="{ipv6_file}"
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR="{out_dir}"
+FSS_WHITE_DOMAIN_FILE="{white_dom}"
+FSS_WHITE_DOMAIN_SIG_FILE="{root}/white.sig"
+FSS_STATIC_WHITE_SNAP_V4="{root}/legacy4"
+FSS_STATIC_WHITE_SNAP_V6="{root}/legacy6"
+fss_collect_current_static_ip_lists() {{ for f in "$@"; do : > "$f"; done; }}
+fss_mktemp_dir() {{ mktemp -d "{root}/fc.XXXXXX"; }}
+md5sum() {{ python3 -c 'import hashlib,sys; print(hashlib.md5(sys.stdin.buffer.read()).hexdigest(), "-")'; }}
+fss_static_ignlist_v4() {{ printf '203.0.113.9\\n192.0.2.1\\n'; }}
+fss_static_ignlist_v6() {{ printf '2001:db8::9\\nfe80::/10\\n'; }}
+add_wan_bypass_ips_to_ignlist() {{ return 0; }}
+add_current_server_ip_to_ignlist() {{ return 0; }}
+ipset() {{
+    printf '%s\\n' "$*" > "{args_file}"
+    cat > "{captured}"
+    return 0
+}}
+reconcile_fail_closed_ipsets
+"""
+            subprocess.run(["sh", "-ec", script], check=True, capture_output=True, text=True)
+            lines = captured.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines.count("add ignlist_fc_tmp 203.0.113.9"), 1)
+            self.assertEqual(lines.count("add ignlist6_fc_tmp 2001:db8::9"), 1)
+            self.assertEqual(args_file.read_text(encoding="utf-8").strip(), "-R -!")
+
+    def test_webrtc_proxy_does_not_hijack_per_rule_or_non_follow_ipv6(self):
+        fns = "\n\n".join(
+            extract_shell_function(SHUNT_SH, fn)
+            for fn in [
+                "fss_shunt_target_is_direct",
+                "fss_shunt_target_is_reject",
+                "fss_shunt_target_is_special",
+                "fss_shunt_target_outbound_tag",
+                "fss_shunt_get_ipv6_outbound_mode",
+                "fss_shunt_get_ipv6_priority_mode",
+                "fss_shunt_get_ipv6_proxy_target",
+                "fss_shunt_needs_ipv6_inbound",
+                "fss_shunt_ipv6_override_proxy_rules",
+                "fss_shunt_global_ipv6_outbound_tag",
+                "fss_shunt_emit_ipv6_exit_route_rule",
+                "fss_shunt_rule_ipv6_tag",
+                "fss_shunt_emit_status_probe_route_rule",
+                "fss_shunt_get_webrtc_proxy_target",
+                "fss_shunt_emit_webrtc_route_rule",
+                "fss_shunt_host_from_url",
+                "fss_shunt_json_array_from_file",
+                "fss_shunt_make_rule_tag",
+                "fss_shunt_emit_routing_rule_line",
+                "fss_shunt_emit_routing_rules_json",
+                "fss_shunt_emit_outbounds_json",
+                "fss_shunt_build_xray_config",
+            ]
+        )
+
+        def build(env_overrides: dict) -> list:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out_dir = root / "outbounds"
+                out_dir.mkdir()
+                for nid in ("1", "2", "9"):
+                    (out_dir / f"{nid}_outbounds.json").write_text(
+                        json.dumps({"tag": f"proxy{nid}", "protocol": "vless", "settings": {}}),
+                        encoding="utf-8",
+                    )
+                (root / "ai.domains").write_text("domain:openai.com\n", encoding="utf-8")
+                active = root / "active.tsv"
+                active.write_text(f"r_ai|2|{root}/ai.domains|builtin|ai|AI\n", encoding="utf-8")
+                targets = root / "targets.txt"
+                targets.write_text("2\n9\n", encoding="utf-8")
+                ipv6_file = root / "ipv6.tsv"
+                ipv6_file.write_text("r_ai|REJECT\n", encoding="utf-8")
+                cfg = root / "xray.json"
+                script = f"""
+{fns}
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR="{out_dir}"
+FSS_SHUNT_RUNTIME_ACTIVE_FILE="{active}"
+FSS_SHUNT_RUNTIME_TARGET_FILE="{targets}"
+FSS_SHUNT_RUNTIME_IPV6_FILE="{ipv6_file}"
+fss_shunt_rule_ipv6_requested() {{ [ -s "$FSS_SHUNT_RUNTIME_IPV6_FILE" ]; }}
+fss_shunt_node_supported() {{ return 0; }}
+fss_shunt_mode_selected() {{ return 0; }}
+fss_shunt_validate_current_node() {{ return 0; }}
+fss_shunt_prepare_runtime() {{ return 0; }}
+fss_shunt_prepare_outbound_cache() {{ return 0; }}
+fss_shunt_write_hot_reload_state() {{ return 0; }}
+fss_shunt_get_effective_default_target() {{ echo "1"; }}
+fss_shunt_emit_dns_relay_route_rule() {{ :; }}
+fss_shunt_rule_backend() {{ echo "text"; }}
+fss_shunt_resolve_ipv6_node_id() {{ printf '%s\\n' "${{ss_basic_proxy_ipv6_node:-}}"; }}
+gen_xray_dns_inbound() {{ :; }}
+fss_shunt_log() {{ :; }}
+fss_shunt_build_xray_config "{cfg}" "1"
+"""
+                env = os.environ.copy()
+                env.update({
+                    "ss_basic_mode": "7",
+                    "ss_basic_proxy_ipv6": "1",
+                    "ss_basic_block_webrtc": "1",
+                    "ss_basic_block_webrtc_action": "proxy",
+                    "ss_basic_block_webrtc_ports": "all",
+                    "ss_basic_block_webrtc_node": "1",
+                    "ss_basic_block_webrtc_ipv6": "1",
+                    "ss_basic_furl": "",
+                    "ss_basic_curl": "",
+                })
+                env.update(env_overrides)
+                subprocess.run(["sh", "-ec", script], env=env, check=True, capture_output=True, text=True)
+                return json.loads(cfg.read_text(encoding="utf-8"))["routing"]["rules"]
+
+        # Global follow + webrtc IPv6 on: fss_webrtc is IPv4-only, fss_webrtc_v6 comes AFTER per-rule reject.
+        rules_follow = build({"ss_basic_proxy_ipv6_outbound": "follow"})
+        by_tag = {r.get("ruleTag"): r for r in rules_follow}
+        tags = [r.get("ruleTag") for r in rules_follow]
+        self.assertEqual(by_tag["fss_webrtc"]["inboundTag"], ["tproxy-in"])
+        self.assertEqual(by_tag["fss_webrtc_v6"]["inboundTag"], ["tproxy-in-v6"])
+        self.assertLess(tags.index("fss_r_ai_domain_v6"), tags.index("fss_webrtc_v6"))
+
+        # Global reject or webrtc IPv6 disabled: never emit fss_webrtc_v6.
+        for overrides in (
+            {"ss_basic_proxy_ipv6_outbound": "reject"},
+            {"ss_basic_proxy_ipv6_outbound": "node", "ss_basic_proxy_ipv6_node": "9"},
+            {"ss_basic_proxy_ipv6_outbound": "follow", "ss_basic_block_webrtc_ipv6": "0"},
+        ):
+            rules_no_v6 = build(overrides)
+            no_v6_by_tag = {r.get("ruleTag"): r for r in rules_no_v6}
+            self.assertEqual(no_v6_by_tag["fss_webrtc"]["inboundTag"], ["tproxy-in"])
+            self.assertNotIn("fss_webrtc_v6", no_v6_by_tag)
+
+    def test_ipv6_rule_target_recovers_after_transient_outbound_failure(self):
+        code = "\n".join(extract_shell_function(SHUNT_SH, name) for name in [
+            "fss_shunt_prepare_outbound_cache",
+            "fss_shunt_prune_runtime_targets_by_cache",
+            "fss_shunt_rule_ipv6_tag",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "active").write_text("r_ai|1|ai.domains|builtin|ai|AI\n", encoding="utf-8")
+            (root / "targets").write_text("1\n9\n", encoding="utf-8")
+            (root / "ipv6").write_text("r_ai|9\n", encoding="utf-8")
+            script = f"""
+{code}
+FSS_SHUNT_RUNTIME_DIR="{root}"
+FSS_SHUNT_RUNTIME_TARGET_FILE="{root}/targets"
+FSS_SHUNT_RUNTIME_ACTIVE_FILE="{root}/active"
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR="{root}/outbounds"
+FSS_SHUNT_RUNTIME_IPV6_FILE="{root}/ipv6"
+fss_shunt_get_effective_default_target() {{ echo 1; }}
+fss_shunt_target_is_special() {{ return 1; }}
+fss_shunt_get_webrtc_proxy_target() {{ :; }}
+fss_shunt_get_ipv6_proxy_target() {{ :; }}
+fss_shunt_log() {{ :; }}
+fss_shunt_try_prepare_webtest_outbounds() {{
+    rm -rf "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
+    mkdir -p "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
+    if [ "$FAIL_NODE_9" = "1" ] && grep -Fxq 9 "$1"; then
+        return 1
+    fi
+    while read -r id; do echo '{{}}' > "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/${{id}}_outbounds.json"; done < "$1"
+}}
+FAIL_NODE_9=1
+fss_shunt_prepare_outbound_cache 1
+[ "$(fss_shunt_rule_ipv6_tag r_ai)" = reject ]
+# Simulate cached runtime on next restart (targets.txt still missing 9, ipv6 file retains r_ai|9)
+FAIL_NODE_9=0
+fss_shunt_prepare_outbound_cache 1
+[ "$(fss_shunt_rule_ipv6_tag r_ai)" = proxy9 ]
+"""
+            subprocess.run(["sh", "-ec", script], check=True)
+
+    def test_apply_ss_aborts_before_kill_when_follow_has_per_rule_ipv6_and_no_filter_table(self):
+        apply_ss = extract_shell_function(SSCONFIG, "apply_ss")
+        script = f"""
+{apply_ss}
+ss_basic_mode=7
+ss_basic_status=1
+ss_basic_proxy_ipv6=1
+ss_basic_proxy_ipv6_outbound=follow
+echo_date() {{ :; }}
+fss_base_load_current_node_env() {{ return 0; }}
+refresh_runtime_context() {{ return 0; }}
+ipv6_proxy_has_rule_policy() {{ return 0; }}
+ip6tables() {{ return 1; }}
+kill_process() {{ echo "MUST_NOT_KILL"; exit 99; }}
+if apply_ss; then exit 1; fi
+"""
+        res = subprocess.run(["sh", "-ec", script], capture_output=True, text=True, check=True)
+        self.assertNotIn("MUST_NOT_KILL", res.stdout)
+
+    def test_subscribe_rewrite_emits_notice_on_missing_ipv6_rule_node_and_lifecycle_wired(self):
+        subscribe = ROOT / "fancyss/scripts/ss_node_subscribe.sh"
+        code = "\n".join(extract_shell_function(subscribe, name) for name in [
+            "sub_parse_shunt_rule_fields",
+            "sub_apply_shunt_reference_rewrite",
+        ])
+        rules = json.dumps([
+            {"id": "r1", "preset": "netflix", "target_node_id": "1", "target_node_identity": "id1",
+             "ipv6_mode": "node", "ipv6_node_id": "9", "ipv6_node_identity": "gone-v6"}
+        ])
+        rules_b64 = base64.b64encode(rules.encode()).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notice_log = root / "notices.log"
+            saved_rules = root / "saved_rules.b64"
+            script = f"""
+{code}
+DIR="{root}"
+echo_date() {{ :; }}
+fss_b64_encode() {{ printf '%s' "$1" | base64 | tr -d '\\n'; }}
+fss_b64_decode() {{ printf '%s' "$1" | base64 -d; }}
+fss_get_node_identity_by_id() {{ [ "$1" = "1" ] && echo "id1"; }}
+sub_resolve_reference_new_id() {{
+    if [ "$2" = "id1" ]; then echo "1"; return 0; fi
+    return 1
+}}
+sub_reference_notice_add() {{ printf '%s|%s\\n' "$1" "$6" >> "{notice_log}"; }}
+dbus() {{
+    case "$1:$2" in
+    get:ss_basic_shunt_default_node) echo "1" ;;
+    get:ss_basic_shunt_default_node_identity) echo "id1" ;;
+    get:ss_basic_proxy_ipv6_outbound) echo "follow" ;;
+    get:ss_basic_shunt_rules) printf '%s\\n' "{rules_b64}" ;;
+    set:ss_basic_shunt_rules=*) printf '%s' "${{2#*=}}" > "{saved_rules}" ;;
+    esac
+}}
+sub_apply_shunt_reference_rewrite
+"""
+            subprocess.run(["sh", "-ec", script], check=True)
+            self.assertIn("shunt_rule_ipv6|missing", notice_log.read_text(encoding="utf-8").splitlines())
+            rewritten = json.loads(base64.b64decode(saved_rules.read_text(encoding="utf-8")).decode())
+            self.assertEqual(rewritten[0]["ipv6_node_id"], "")
+            self.assertEqual(rewritten[0]["ipv6_node_identity"], "gone-v6")
+
+        self.assertIn("7914", extract_shell_function(ROOT / "fancyss/scripts/ss_base.sh", "kill_used_port"))
+        self.assertIn("/koolshare/bin/fss-dns-filter", (ROOT / "fancyss/install.sh").read_text(encoding="utf-8"))
+        self.assertIn("/koolshare/bin/fss-dns-filter", (ROOT / "fancyss/uninstall.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

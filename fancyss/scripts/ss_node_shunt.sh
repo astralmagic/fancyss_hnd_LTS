@@ -1639,13 +1639,21 @@ fss_shunt_get_webrtc_proxy_target() {
 }
 
 fss_shunt_emit_webrtc_route_rule() {
-	local current_id="$1"
+	local current_id="$1" ipv6_only="${2:-0}"
 	local target_id=""
 	local outbound_tag=""
-	local runtime_out="" inbound_tags='["tproxy-in"]'
+	local runtime_out=""
+	local rule_tag="fss_webrtc" inbound_tags='["tproxy-in"]'
 
 	[ "${ss_basic_block_webrtc}" = "1" ] || return 0
 	[ "${ss_basic_block_webrtc_action}" = "proxy" ] || return 0
+	if [ "${ipv6_only}" = "1" ]; then
+		[ "${ss_basic_block_webrtc_ipv6:-1}" = "1" ] || return 0
+		[ -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] && fss_shunt_needs_ipv6_inbound || return 0
+		[ "$(fss_shunt_get_ipv6_outbound_mode)" = "follow" ] || return 0
+		rule_tag="fss_webrtc_v6"
+		inbound_tags='["tproxy-in-v6"]'
+	fi
 	target_id="$(fss_shunt_get_webrtc_proxy_target 2>/dev/null)"
 	if [ -n "${target_id}" ]; then
 		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json"
@@ -1657,13 +1665,10 @@ fss_shunt_emit_webrtc_route_rule() {
 		target_id="${current_id}"
 	fi
 	outbound_tag="proxy${target_id}"
-	if [ -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] && fss_shunt_needs_ipv6_inbound; then
-		inbound_tags='["tproxy-in","tproxy-in-v6"]'
-	fi
 	if [ "${ss_basic_block_webrtc_ports}" = "all" ]; then
-		printf '      {"type":"field","ruleTag":"fss_webrtc","inboundTag":%s,"network":"udp","outboundTag":"%s"}' "${inbound_tags}" "${outbound_tag}"
+		printf '      {"type":"field","ruleTag":"%s","inboundTag":%s,"network":"udp","outboundTag":"%s"}' "${rule_tag}" "${inbound_tags}" "${outbound_tag}"
 	else
-		printf '      {"type":"field","ruleTag":"fss_webrtc","inboundTag":%s,"network":"udp","port":"3478-3481,5349,19302-19309","outboundTag":"%s"}' "${inbound_tags}" "${outbound_tag}"
+		printf '      {"type":"field","ruleTag":"%s","inboundTag":%s,"network":"udp","port":"3478-3481,5349,19302-19309","outboundTag":"%s"}' "${rule_tag}" "${inbound_tags}" "${outbound_tag}"
 	fi
 }
 
@@ -2320,6 +2325,7 @@ fss_shunt_prepare_outbound_cache() {
 	{
 		cat "${ids_file}"
 		[ ! -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ] || cat "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
+		[ ! -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || awk -F '|' '$2 ~ /^[0-9]+$/ {print $2}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}"
 		[ -z "${ipv6_target}" ] || printf '%s\n' "${ipv6_target}"
 	} | sort -u > "${all_ids}" || return 1
 
@@ -2498,6 +2504,10 @@ EOF2
 		status_rule="$(fss_shunt_emit_status_probe_route_rule "${current_id}" 1)"
 		if [ -n "${status_rule}" ]; then
 			printf ',\n%s\n' "${status_rule}" >> "${tmp_file}"
+		fi
+		webrtc_rule="$(fss_shunt_emit_webrtc_route_rule "${current_id}" 1)"
+		if [ -n "${webrtc_rule}" ]; then
+			printf ',\n%s\n' "${webrtc_rule}" >> "${tmp_file}"
 		fi
 	fi
 	ipv6_exit_rule="$(fss_shunt_emit_ipv6_exit_route_rule)"

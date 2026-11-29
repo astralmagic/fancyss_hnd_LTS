@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -156,6 +157,13 @@ func (r relay) answer(query []byte, network string) []byte {
 	return reply
 }
 
+var udpBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 65535)
+		return &buf
+	},
+}
+
 func exchange(network, address string, query []byte) ([]byte, error) {
 	conn, err := net.DialTimeout(network, address, timeout)
 	if err != nil {
@@ -174,9 +182,13 @@ func exchange(network, address string, query []byte) ([]byte, error) {
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
-	reply := make([]byte, 65535)
-	n, err := conn.Read(reply)
-	return reply[:n], err
+	bufPtr := udpBufPool.Get().(*[]byte)
+	defer udpBufPool.Put(bufPtr)
+	n, err := conn.Read(*bufPtr)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), (*bufPtr)[:n]...), nil
 }
 
 func readTCP(r io.Reader) ([]byte, error) {
@@ -202,8 +214,30 @@ func writeTCP(w io.Writer, packet []byte) error {
 func (r relay) serveUDP(conn net.PacketConn) error {
 	workers := make(chan struct{}, 64)
 	buf := make([]byte, 65535)
+	udpConn, isUDP := conn.(*net.UDPConn)
+	var oob []byte
+	if isUDP {
+		enableUDPPktInfo(udpConn)
+		oob = make([]byte, 128)
+	}
 	for {
-		n, addr, err := conn.ReadFrom(buf)
+		var (
+			n        int
+			addr     net.Addr
+			udpAddr  *net.UDPAddr
+			replyOOB []byte
+			err      error
+		)
+		if isUDP {
+			var oobn int
+			n, oobn, _, udpAddr, err = udpConn.ReadMsgUDP(buf, oob)
+			if err == nil && oobn > 0 {
+				replyOOB = replyPktInfoOOB(oob[:oobn])
+			}
+			addr = udpAddr
+		} else {
+			n, addr, err = conn.ReadFrom(buf)
+		}
 		if err != nil {
 			return err
 		}
@@ -215,9 +249,16 @@ func (r relay) serveUDP(conn net.PacketConn) error {
 		query := append([]byte(nil), buf[:n]...)
 		go func() {
 			defer func() { <-workers }()
-			if response := r.answer(query, "udp"); response != nil {
-				_, _ = conn.WriteTo(response, addr)
+			response := r.answer(query, "udp")
+			if response == nil {
+				return
 			}
+			if isUDP && len(replyOOB) > 0 {
+				if _, _, err := udpConn.WriteMsgUDP(response, replyOOB, udpAddr); err == nil {
+					return
+				}
+			}
+			_, _ = conn.WriteTo(response, addr)
 		}()
 	}
 }
