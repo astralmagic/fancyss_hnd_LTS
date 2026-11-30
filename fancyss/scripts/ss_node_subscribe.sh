@@ -3833,6 +3833,62 @@ sub_apply_shunt_reference_rewrite(){
 		;;
 	esac
 
+	local default_dialer=""
+	local default_dialer_identity=""
+	local default_dialer_upper=""
+	default_dialer="$(dbus get ss_basic_shunt_default_dialer_node)"
+	default_dialer_identity="$(dbus get ss_basic_shunt_default_dialer_node_identity)"
+	default_dialer_upper="$(printf '%s' "${default_dialer}" | tr '[:lower:]' '[:upper:]')"
+	case "${default_target}" in
+	DIRECT|REJECT)
+		if [ -n "${default_dialer}${default_dialer_identity}" ];then
+			dbus set ss_basic_shunt_default_dialer_node=""
+			dbus set ss_basic_shunt_default_dialer_node_identity=""
+			changed_default=$((changed_default + 1))
+		fi
+		;;
+	*)
+		if [ "${default_dialer_upper}" = "NONE" ];then
+			if [ -n "${default_dialer_identity}" ];then
+				dbus set ss_basic_shunt_default_dialer_node_identity=""
+				changed_default=$((changed_default + 1))
+			fi
+		elif [ -n "${default_dialer}${default_dialer_identity}" ];then
+			mapped_target="$(sub_resolve_reference_new_id "${default_dialer}" "${default_dialer_identity}" strict 2>/dev/null)" || mapped_target=""
+			if [ -n "${mapped_target}" ];then
+				mapped_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+				[ -n "${mapped_identity}" ] || mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)"
+				if [ "${mapped_target}" != "${default_dialer}" ];then
+					dbus set ss_basic_shunt_default_dialer_node="${mapped_target}"
+					changed_default=$((changed_default + 1))
+				fi
+				if [ -n "${mapped_identity}" ] && [ "${mapped_identity}" != "${default_dialer_identity}" ];then
+					dbus set ss_basic_shunt_default_dialer_node_identity="${mapped_identity}"
+					synced_identities=$((synced_identities + 1))
+				fi
+			else
+				if [ -n "${default_dialer_identity}" ];then
+					if [ -n "${default_dialer}" ];then
+						dbus set ss_basic_shunt_default_dialer_node=""
+					fi
+				else
+					if [ "${default_dialer}" != "UNRESOLVED" ];then
+						dbus set ss_basic_shunt_default_dialer_node="UNRESOLVED"
+					fi
+				fi
+				sub_reference_notice_add \
+					"shunt_default_dialer" \
+					"分流兜底前置代理已失效" \
+					"节点分流兜底出站指定的前置代理节点已无法恢复，请进入节点分流页面重新选择。" \
+					"${default_dialer}" \
+					"" \
+					"missing"
+				unresolved=$((unresolved + 1))
+			fi
+		fi
+		;;
+	esac
+
 	local ipv6_target=""
 	local ipv6_identity=""
 	ipv6_target="$(dbus get ss_basic_proxy_ipv6_node)"
@@ -3937,6 +3993,73 @@ sub_apply_shunt_reference_rewrite(){
 			[ "${target_changed}" = "1" ] && changed_rules=$((changed_rules + 1))
 			[ "${identity_changed}" = "1" ] && synced_identities=$((synced_identities + 1))
 		fi
+		local rule_dialer=""
+		local rule_dialer_identity=""
+		local rule_dialer_upper=""
+		local next_rule_dialer=""
+		local next_rule_dialer_identity=""
+		rule_dialer="$(printf '%s' "${new_line}" | jq -r '.dialer_node_id // empty')"
+		rule_dialer_identity="$(printf '%s' "${new_line}" | jq -r '.dialer_node_identity // empty')"
+		rule_dialer_upper="$(printf '%s' "${rule_dialer}" | tr '[:lower:]' '[:upper:]')"
+		case "${desired_target}" in
+		DIRECT|REJECT)
+			if [ -n "${rule_dialer}${rule_dialer_identity}" ]; then
+				new_line="$(printf '%s' "${new_line}" | jq -c '.dialer_node_id = "" | .dialer_node_identity = ""')" || {
+					rm -f "${rules_file}" "${updated_rules_file}"
+					return 1
+				}
+				changed_rules=$((changed_rules + 1))
+			fi
+			;;
+		*)
+			if [ "${rule_dialer_upper}" = "NONE" ]; then
+				if [ -n "${rule_dialer_identity}" ] || [ "${rule_dialer}" != "NONE" ]; then
+					new_line="$(printf '%s' "${new_line}" | jq -c '.dialer_node_id = "NONE" | .dialer_node_identity = ""')" || {
+						rm -f "${rules_file}" "${updated_rules_file}"
+						return 1
+					}
+					changed_rules=$((changed_rules + 1))
+				fi
+			elif [ -n "${rule_dialer}${rule_dialer_identity}" ]; then
+				mapped_target="$(sub_resolve_reference_new_id "${rule_dialer}" "${rule_dialer_identity}" strict 2>/dev/null)" || mapped_target=""
+				if [ -n "${mapped_target}" ]; then
+					next_rule_dialer="${mapped_target}"
+					next_rule_dialer_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)" || next_rule_dialer_identity=""
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="${rule_dialer_identity}"
+				else
+					if [ -n "${rule_dialer_identity}" ]; then
+						next_rule_dialer=""
+						next_rule_dialer_identity="${rule_dialer_identity}"
+					else
+						next_rule_dialer="UNRESOLVED"
+						next_rule_dialer_identity=""
+					fi
+					echo_date "🧭分流规则前置代理已失效：【${label}】未能解析新前置代理节点。"
+					sub_reference_notice_add \
+						"shunt_rule_dialer" \
+						"分流规则前置代理已失效" \
+						"节点分流规则【${label}】指定的前置代理节点已无法恢复，请进入节点分流页面重新选择。" \
+						"${rule_dialer}" \
+						"" \
+						"missing"
+					unresolved=$((unresolved + 1))
+				fi
+				if [ "${next_rule_dialer}|${next_rule_dialer_identity}" != "${rule_dialer}|${rule_dialer_identity}" ]; then
+					new_line="$(printf '%s' "${new_line}" | jq -c --arg target "${next_rule_dialer}" --arg identity "${next_rule_dialer_identity}" '.dialer_node_id = $target | .dialer_node_identity = $identity')" || {
+						rm -f "${rules_file}" "${updated_rules_file}"
+						return 1
+					}
+					if [ "${next_rule_dialer}" != "${rule_dialer}" ] && [ -n "${mapped_target}" ]; then
+						changed_rules=$((changed_rules + 1))
+					fi
+					if [ "${next_rule_dialer_identity}" != "${rule_dialer_identity}" ]; then
+						synced_identities=$((synced_identities + 1))
+					fi
+				fi
+			fi
+			;;
+		esac
 		if [ "$(printf '%s' "${new_line}" | jq -r '.ipv6_mode // empty')" = "node" ]; then
 			ipv6_target="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_id // empty')"
 			ipv6_identity="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_identity // empty')"
@@ -3965,6 +4088,55 @@ sub_apply_shunt_reference_rewrite(){
 				}
 				if [ -n "${mapped_target}" ]; then
 					changed_rules=$((changed_rules + 1))
+				fi
+			fi
+			rule_dialer="$(printf '%s' "${new_line}" | jq -r '.ipv6_dialer_node_id // empty')"
+			rule_dialer_identity="$(printf '%s' "${new_line}" | jq -r '.ipv6_dialer_node_identity // empty')"
+			rule_dialer_upper="$(printf '%s' "${rule_dialer}" | tr '[:lower:]' '[:upper:]')"
+			if [ "${rule_dialer_upper}" = "NONE" ]; then
+				if [ -n "${rule_dialer_identity}" ] || [ "${rule_dialer}" != "NONE" ]; then
+					new_line="$(printf '%s' "${new_line}" | jq -c '.ipv6_dialer_node_id = "NONE" | .ipv6_dialer_node_identity = ""')" || {
+						rm -f "${rules_file}" "${updated_rules_file}"
+						return 1
+					}
+					changed_rules=$((changed_rules + 1))
+				fi
+			elif [ -n "${rule_dialer}${rule_dialer_identity}" ]; then
+				mapped_target="$(sub_resolve_reference_new_id "${rule_dialer}" "${rule_dialer_identity}" strict 2>/dev/null)" || mapped_target=""
+				if [ -n "${mapped_target}" ]; then
+					next_rule_dialer="${mapped_target}"
+					next_rule_dialer_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)" || next_rule_dialer_identity=""
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="${rule_dialer_identity}"
+				else
+					if [ -n "${rule_dialer_identity}" ]; then
+						next_rule_dialer=""
+						next_rule_dialer_identity="${rule_dialer_identity}"
+					else
+						next_rule_dialer="UNRESOLVED"
+						next_rule_dialer_identity=""
+					fi
+					echo_date "🧭分流规则 IPv6 前置代理已失效：【${label}】未能解析新 IPv6 前置代理节点。"
+					sub_reference_notice_add \
+						"shunt_rule_ipv6_dialer" \
+						"分流规则 IPv6 前置代理已失效" \
+						"节点分流规则【${label}】指定的 IPv6 前置代理节点已无法恢复，请进入节点分流页面重新选择。" \
+						"${rule_dialer}" \
+						"" \
+						"missing"
+					unresolved=$((unresolved + 1))
+				fi
+				if [ "${next_rule_dialer}|${next_rule_dialer_identity}" != "${rule_dialer}|${rule_dialer_identity}" ]; then
+					new_line="$(printf '%s' "${new_line}" | jq -c --arg target "${next_rule_dialer}" --arg identity "${next_rule_dialer_identity}" '.ipv6_dialer_node_id = $target | .ipv6_dialer_node_identity = $identity')" || {
+						rm -f "${rules_file}" "${updated_rules_file}"
+						return 1
+					}
+					if [ "${next_rule_dialer}" != "${rule_dialer}" ] && [ -n "${mapped_target}" ]; then
+						changed_rules=$((changed_rules + 1))
+					fi
+					if [ "${next_rule_dialer_identity}" != "${rule_dialer_identity}" ]; then
+						synced_identities=$((synced_identities + 1))
+					fi
 				fi
 			fi
 		fi

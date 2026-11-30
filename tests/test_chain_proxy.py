@@ -1478,6 +1478,480 @@ assert.equal(ctx.getNodeCtx().chain_proxy_on, false);
         res = subprocess.run(["node", "-e", js_check, str(WEB_ASP_PATH)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
+    def test_shunt_per_rule_and_fallback_branch_dialer_overrides(self):
+        nodes = {
+            "1": {"type": "4", "name": "RelayA", "_dialer_proxy": "4"},
+            "2": {"type": "4", "name": "Landing", "_dialer_proxy": "5"},
+            "3": {"type": "4", "name": "RelayB"},
+            "4": {"type": "4", "name": "RelayA_Upstream"},
+            "5": {"type": "4", "name": "NodeDefaultRelay"},
+        }
+        shunt_fns = [
+            "fss_shunt_resolve_dialer_override",
+            "fss_shunt_spec_make",
+            "fss_shunt_spec_node_id",
+            "fss_shunt_spec_dialer",
+            "fss_shunt_spec_file_key",
+            "fss_shunt_target_is_direct",
+            "fss_shunt_target_is_reject",
+            "fss_shunt_target_is_special",
+            "fss_shunt_target_is_proxy_node",
+            "fss_shunt_target_outbound_tag",
+            "fss_shunt_get_effective_default_spec",
+            "fss_shunt_prepare_runtime",
+            "fss_shunt_emit_extra_outbounds_file",
+            "fss_shunt_emit_outbounds_json",
+            "fss_shunt_json_array_from_file",
+            "fss_shunt_emit_routing_rule_line",
+            "fss_shunt_make_rule_tag",
+            "fss_shunt_inherited_ipv6_tag",
+            "fss_shunt_emit_routing_rules_json",
+            "fss_shunt_postprocess_chain_outbounds",
+            "fss_shunt_try_prepare_webtest_outbounds",
+            "fss_shunt_prune_runtime_targets_by_cache",
+            "fss_shunt_prepare_target_chains",
+            "fss_shunt_prepare_outbound_cache",
+        ]
+        result = self.run_shell(nodes, [(SHUNT_PATH, shunt_fns)], r"""
+ss_basic_mode=7
+ss_basic_proxy_ipv6=0
+ss_basic_shunt_default_node=2
+ss_basic_shunt_default_dialer_node=3
+FSS_SHUNT_DIRECT_TARGET=DIRECT
+FSS_SHUNT_REJECT_TARGET=REJECT
+FSS_SHUNT_DEFAULT_DIALER_NODE_DBUS_KEY=ss_basic_shunt_default_dialer_node
+FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY=ss_basic_shunt_default_dialer_node_identity
+FSS_SHUNT_MAX_RULES=16
+FSS_SHUNT_MAX_TARGETS=8
+FSS_SHUNT_RUNTIME_DIR=$DIR/runtime
+FSS_SHUNT_RUNTIME_RULE_DIR=$DIR/runtime/rules
+FSS_SHUNT_RUNTIME_ACTIVE_FILE=$DIR/runtime/active_rules.tsv
+FSS_SHUNT_RUNTIME_TARGET_FILE=$DIR/runtime/target_nodes.txt
+FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE=$DIR/runtime/chain_deps.txt
+FSS_SHUNT_RUNTIME_IPV6_FILE=$DIR/runtime/ipv6_rules.tsv
+FSS_SHUNT_RUNTIME_PROXY_FILE=$DIR/runtime/proxy.txt
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR=$DIR/runtime/outbounds
+FSS_WEBTEST_CACHE_NODE_DIR=$DIR/cache/nodes
+mkdir -p "$FSS_WEBTEST_CACHE_NODE_DIR" "$FSS_SHUNT_RUNTIME_DIR"
+for nid in 1 2 3 4 5; do
+    printf '{"tag":"proxy%s","protocol":"vless","settings":{"vnext":[{"address":"203.0.113.%s","port":443}]}}\n' "$nid" "$nid" > "$FSS_WEBTEST_CACHE_NODE_DIR/${nid}_outbounds.json"
+done
+fss_shunt_mode_selected() { return 0; }
+fss_shunt_rules_enabled() { return 0; }
+fss_shunt_runtime_key() { echo k1; }
+fss_shunt_runtime_is_fresh() { return 1; }
+fss_shunt_cleanup_runtime() { rm -rf "$FSS_SHUNT_RUNTIME_RULE_DIR" "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"; }
+fss_shunt_write_rules_mirror() { :; }
+fss_shunt_write_runtime_meta() { :; }
+fss_shunt_log() { :; }
+fss_shunt_node_supported() { fss_node_exists "$1"; }
+fss_shunt_get_effective_default_target() { echo 2; }
+fss_shunt_get_webrtc_proxy_target() { :; }
+fss_shunt_get_ipv6_proxy_target() { :; }
+fss_shunt_needs_ipv6_inbound() { return 1; }
+fss_shunt_ipv6_override_proxy_rules() { return 1; }
+fss_shunt_rule_backend() { echo list; }
+fss_shunt_try_prepare_node_tool_runtime_artifacts() { return 1; }
+fss_refresh_node_json_cache() { return 0; }
+fss_shunt_need_webtest_cache_rebuild() { return 1; }
+fss_shunt_link_webtest_cache_outbounds() {
+    mkdir -p "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
+    while IFS= read -r nid; do
+        [ -n "$nid" ] || continue
+        ln -sf "$FSS_WEBTEST_CACHE_NODE_DIR/${nid}_outbounds.json" "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/${nid}_outbounds.json"
+    done < "$1"
+}
+fss_shunt_rules_json() {
+    cat <<'JSON'
+[
+  {"id":"r_ai","enabled":"1","source":"builtin","preset":"openai","target_node_id":"2","dialer_node_id":"1"},
+  {"id":"r_nf","enabled":"1","source":"builtin","preset":"netflix","target_node_id":"2","dialer_node_id":"3"},
+  {"id":"r_yt","enabled":"1","source":"builtin","preset":"youtube","target_node_id":"2","dialer_node_id":"NONE"},
+  {"id":"r_gh","enabled":"1","source":"builtin","preset":"github","target_node_id":"2","dialer_node_id":""}
+]
+JSON
+}
+fss_shunt_materialize_rule_domains() {
+    printf 'domain:%s.example\n' "$2" > "$4"
+    echo 1
+}
+
+fss_shunt_prepare_runtime
+fss_shunt_prepare_outbound_cache 1
+printf '{\n"outbounds": [\n' > "$DIR/out.json"
+fss_shunt_emit_outbounds_json 1 >> "$DIR/out.json"
+printf '\n],\n"rules": [\n' >> "$DIR/out.json"
+fss_shunt_emit_routing_rules_json >> "$DIR/out.json"
+printf ',\n{"type":"field","ruleTag":"fss_default","outboundTag":"%s"}\n' "$(fss_shunt_target_outbound_tag "$(fss_shunt_get_effective_default_spec)")" >> "$DIR/out.json"
+printf ']\n}\n' >> "$DIR/out.json"
+
+# Cached base symlink target must remain untouched (no dialerProxy written into cache)
+! grep -q dialerProxy "$FSS_WEBTEST_CACHE_NODE_DIR/2_outbounds.json"
+cat "$DIR/out.json"
+""")
+        data = json.loads(result)
+        obs_by_tag = {}
+        for ob in data["outbounds"]:
+            tag = ob["tag"]
+            self.assertNotIn(tag, obs_by_tag, f"Duplicate outbound tag emitted: {tag}")
+            obs_by_tag[tag] = ob
+
+        # Verify every branch variant outbound has the exact expected dialerProxy
+        self.assertEqual(obs_by_tag["proxy2_d1"]["streamSettings"]["sockopt"]["dialerProxy"], "proxy1")
+        self.assertEqual(obs_by_tag["proxy1"]["streamSettings"]["sockopt"]["dialerProxy"], "proxy4")
+        self.assertNotIn("dialerProxy", obs_by_tag["proxy4"].get("streamSettings", {}).get("sockopt", {}))
+        self.assertEqual(obs_by_tag["proxy2_d3"]["streamSettings"]["sockopt"]["dialerProxy"], "proxy3")
+        self.assertNotIn("dialerProxy", obs_by_tag["proxy3"].get("streamSettings", {}).get("sockopt", {}))
+        self.assertNotIn("dialerProxy", obs_by_tag["proxy2_d0"].get("streamSettings", {}).get("sockopt", {}))
+        self.assertEqual(obs_by_tag["proxy2"]["streamSettings"]["sockopt"]["dialerProxy"], "proxy5")
+        self.assertIn("proxy5", obs_by_tag)
+
+        # Verify each routing rule and fallback points to its exact branch outbound tag
+        rules_by_tag = {r["ruleTag"]: r["outboundTag"] for r in data["rules"]}
+        self.assertEqual(rules_by_tag["fss_r_ai_domain"], "proxy2_d1")
+        self.assertEqual(rules_by_tag["fss_r_nf_domain"], "proxy2_d3")
+        self.assertEqual(rules_by_tag["fss_r_yt_domain"], "proxy2_d0")
+        self.assertEqual(rules_by_tag["fss_r_gh_domain"], "proxy2")
+        self.assertEqual(rules_by_tag["fss_default"], "proxy2_d3")
+
+    def test_shunt_branch_dialer_fail_closed_and_clone_only_base_cleanup(self):
+        nodes = {
+            "1": {"type": "4", "name": "Relay1"},
+            "2": {"type": "4", "name": "LandingBrokenDefault", "_dialer_proxy_unresolved": "1", "_dialer_proxy_name": "Gone"},
+            "3": {"type": "4", "name": "CycleRelay", "_dialer_proxy": "2"},
+        }
+        shunt_fns = [
+            "fss_shunt_resolve_dialer_override",
+            "fss_shunt_spec_make",
+            "fss_shunt_spec_node_id",
+            "fss_shunt_spec_dialer",
+            "fss_shunt_spec_file_key",
+            "fss_shunt_target_is_direct",
+            "fss_shunt_target_is_reject",
+            "fss_shunt_target_is_special",
+            "fss_shunt_target_is_proxy_node",
+            "fss_shunt_target_outbound_tag",
+            "fss_shunt_get_effective_default_spec",
+            "fss_shunt_get_webrtc_proxy_target",
+            "fss_shunt_prepare_runtime",
+            "fss_shunt_postprocess_chain_outbounds",
+            "fss_shunt_try_prepare_webtest_outbounds",
+            "fss_shunt_prepare_target_chains",
+        ]
+        self.run_shell(nodes, [(SSCONFIG_PATH, ["validate_chain_proxy_preflight"]), (SHUNT_PATH, shunt_fns)], r"""
+ss_basic_mode=7
+ssconf_basic_node=1
+ss_basic_proxy_ipv6=0
+FSS_SHUNT_DIRECT_TARGET=DIRECT
+FSS_SHUNT_REJECT_TARGET=REJECT
+FSS_SHUNT_DEFAULT_DIALER_NODE_DBUS_KEY=ss_basic_shunt_default_dialer_node
+FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY=ss_basic_shunt_default_dialer_node_identity
+FSS_SHUNT_MAX_RULES=16
+FSS_SHUNT_MAX_TARGETS=8
+FSS_SHUNT_RUNTIME_DIR=$DIR/runtime
+FSS_SHUNT_RUNTIME_RULE_DIR=$DIR/runtime/rules
+FSS_SHUNT_RUNTIME_ACTIVE_FILE=$DIR/runtime/active_rules.tsv
+FSS_SHUNT_RUNTIME_TARGET_FILE=$DIR/runtime/target_nodes.txt
+FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE=$DIR/runtime/chain_deps.txt
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR=$DIR/runtime/outbounds
+FSS_WEBTEST_CACHE_NODE_DIR=$DIR/cache/nodes
+mkdir -p "$FSS_WEBTEST_CACHE_NODE_DIR" "$FSS_SHUNT_RUNTIME_DIR"
+for nid in 1 2 3; do
+    printf '{"tag":"proxy%s","protocol":"vless","settings":{}}\n' "$nid" > "$FSS_WEBTEST_CACHE_NODE_DIR/${nid}_outbounds.json"
+done
+fss_require_shunt_lib() { :; }
+fss_shunt_mode_selected() { return 0; }
+fss_shunt_rules_enabled() { return 0; }
+fss_shunt_runtime_key() { echo k1; }
+fss_shunt_runtime_is_fresh() { return 1; }
+fss_shunt_cleanup_runtime() { :; }
+fss_shunt_write_rules_mirror() { :; }
+fss_shunt_write_runtime_meta() { :; }
+fss_shunt_log() { :; }
+fss_shunt_node_supported() { fss_node_exists "$1"; }
+fss_shunt_get_effective_default_target() { echo DIRECT; }
+fss_shunt_materialize_rule_domains() { echo 1; }
+fss_shunt_try_prepare_node_tool_runtime_artifacts() { return 1; }
+fss_refresh_node_json_cache() { return 0; }
+fss_shunt_need_webtest_cache_rebuild() { return 1; }
+fss_shunt_link_webtest_cache_outbounds() {
+    mkdir -p "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
+    while IFS= read -r nid; do
+        [ -n "$nid" ] || continue
+        ln -sf "$FSS_WEBTEST_CACHE_NODE_DIR/${nid}_outbounds.json" "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/${nid}_outbounds.json"
+    done < "$1"
+}
+
+# Case A: Missing branch dialer must fail preflight (Fail-Closed)
+fss_shunt_rules_json() { printf '[{"id":"r1","enabled":"1","target_node_id":"2","dialer_node_id":"99"}]'; }
+if validate_chain_proxy_preflight; then exit 1; fi
+
+# Case B: Cross-branch cycle (branch sets 2->3, node 3 has _dialer_proxy=2) must fail preflight
+fss_shunt_rules_json() { printf '[{"id":"r1","enabled":"1","target_node_id":"2","dialer_node_id":"3"}]'; }
+if validate_chain_proxy_preflight; then exit 1; fi
+
+# Case C: Node 2 has broken default dialer, but branch explicitly overrides to valid node 1 -> succeeds
+# AND clone-only plain 2_outbounds.json is removed because plain proxy2 is never used!
+fss_shunt_rules_json() { printf '[{"id":"r1","enabled":"1","target_node_id":"2","dialer_node_id":"1"}]'; }
+validate_chain_proxy_preflight
+printf '1\n2:1\n' > "$DIR/targets.txt"
+fss_shunt_prepare_target_chains "$DIR/targets.txt"
+test -s "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/2_d1_outbounds.json"
+test -s "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/1_outbounds.json"
+test ! -e "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/2_outbounds.json"
+jq -e '.tag == "proxy2_d1" and .streamSettings.sockopt.dialerProxy == "proxy1"' "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/2_d1_outbounds.json" >/dev/null
+""")
+
+    def test_shunt_hot_reload_injects_branch_dialer_variant_in_topological_order(self):
+        nodes = {
+            "1": {"type": "4", "name": "Base"},
+            "2": {"type": "4", "name": "Landing"},
+            "3": {"type": "4", "name": "RelayMid", "_dialer_proxy": "4"},
+            "4": {"type": "4", "name": "RelayEdge"},
+        }
+        shunt_fns = [
+            "fss_shunt_spec_file_key",
+            "fss_shunt_target_is_direct",
+            "fss_shunt_target_is_reject",
+            "fss_shunt_target_outbound_tag",
+            "fss_shunt_postprocess_chain_outbounds",
+            "fss_shunt_try_prepare_webtest_outbounds",
+        ]
+        hot_fns = [
+            "hot_runtime_target_tag",
+            "hot_node_needs_helper",
+            "hot_bypass_new_outbound_server",
+            "hot_add_outbound_from_file",
+            "hot_append_outbound_to_runtime_conf",
+            "hot_collect_missing_chain_nodes",
+            "hot_ensure_targets_loaded",
+        ]
+        result = self.run_shell(nodes, [(SHUNT_PATH, shunt_fns), (HOT_RELOAD_PATH, hot_fns)], r"""
+HOT_STATE_DIR=$DIR/hot
+XRAY_RUNTIME_CONF=$DIR/xray.json
+XRAY_BIN=$DIR/fake_xray
+XRAY_API_SERVER=127.0.0.1:10085
+FSS_SHUNT_RUNTIME_OUTBOUND_DIR=$DIR/outbounds
+FSS_WEBTEST_CACHE_NODE_DIR=$DIR/cache/nodes
+FSS_SHUNT_RUNTIME_ARTIFACT_DIR=$DIR/artifacts
+FSS_WEBTEST_CACHE_DIR=$DIR/cache
+HOT_NEXT_FILE=$HOT_STATE_DIR/next.tsv
+mkdir -p "$HOT_STATE_DIR" "$FSS_WEBTEST_CACHE_NODE_DIR"
+printf '{"outbounds":[{"tag":"proxy1","protocol":"vless","settings":{}}]}\n' > "$XRAY_RUNTIME_CONF"
+for nid in 1 2 3 4; do
+    printf '{"tag":"proxy%s","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443}]}}\n' "$nid" > "$FSS_WEBTEST_CACHE_NODE_DIR/${nid}_outbounds.json"
+done
+cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "ado" ]; then
+    jq -r '.outbounds[0].tag + "|" + (.outbounds[0].streamSettings.sockopt.dialerProxy // "")' "$4" >> "$ADO_LOG"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$XRAY_BIN"
+export ADO_LOG=$DIR/ado.log
+: > "$ADO_LOG"
+hot_log() { :; }
+fss_shunt_log() { :; }
+fss_shunt_try_prepare_node_tool_runtime_artifacts() { return 1; }
+fss_refresh_node_json_cache() { return 0; }
+fss_shunt_need_webtest_cache_rebuild() { return 1; }
+fss_shunt_link_webtest_cache_outbounds() {
+    mkdir -p "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR"
+    while IFS= read -r nid; do
+        [ -n "$nid" ] || continue
+        ln -sf "$FSS_WEBTEST_CACHE_NODE_DIR/${nid}_outbounds.json" "$FSS_SHUNT_RUNTIME_OUTBOUND_DIR/${nid}_outbounds.json"
+    done < "$1"
+}
+printf 'fss_r1_domain|2:3|/tmp/d.txt||||prepend\n' > "$HOT_NEXT_FILE"
+hot_ensure_targets_loaded
+cat "$ADO_LOG"
+""")
+        self.assertEqual(
+            result.strip().splitlines(),
+            ["proxy4|", "proxy3|proxy4", "proxy2_d3|proxy3"],
+        )
+
+    def test_shunt_subscription_reconcile_updates_and_fails_closed_branch_dialers(self):
+        sub_fns = [
+            "sub_parse_shunt_rule_fields",
+            "sub_apply_shunt_reference_rewrite",
+        ]
+        result = self.run_shell({}, [(SUBSCRIBE_PATH, sub_fns)], r"""
+mkdir -p "$DIR/db"
+: > "$DIR/notices.log"
+fss_b64_encode() { printf '%s' "$1" | base64 | tr -d '\n'; }
+fss_b64_decode() { printf '%s' "$1" | base64 -d 2>/dev/null; }
+dbus() {
+    cmd="$1"; shift
+    case "$cmd" in
+    get)
+        if [ -f "$DIR/db/$1" ]; then cat "$DIR/db/$1"; fi
+        ;;
+    set)
+        key="${1%%=*}"; val="${1#*=}"
+        printf '%s' "$val" > "$DIR/db/$key"
+        ;;
+    esac
+}
+echo_date() { :; }
+sub_reconcile_chain_dialer_references() { :; }
+sub_reference_notice_add() { printf '%s|%s\n' "$1" "$4" >> "$DIR/notices.log"; }
+fss_get_node_identity_by_id() {
+    case "$1" in
+    12) echo "id_landing" ;;
+    13) echo "id_relay_ok" ;;
+    14) echo "id_default_relay" ;;
+    esac
+}
+sub_resolve_reference_new_id() {
+    SUB_REFERENCE_RESOLVED_IDENTITY=""
+    case "$2" in
+    id_landing) SUB_REFERENCE_RESOLVED_IDENTITY="id_landing"; echo "12"; return 0 ;;
+    id_relay_ok) SUB_REFERENCE_RESOLVED_IDENTITY="id_relay_ok"; echo "13"; return 0 ;;
+    id_default_relay) SUB_REFERENCE_RESOLVED_IDENTITY="id_default_relay"; echo "14"; return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+dbus set ss_basic_shunt_default_node="2"
+dbus set ss_basic_shunt_default_node_identity="id_landing"
+dbus set ss_basic_shunt_default_dialer_node="4"
+dbus set ss_basic_shunt_default_dialer_node_identity="id_default_relay"
+rules_json='[
+  {"id":"r1","target_node_id":"2","target_node_identity":"id_landing","dialer_node_id":"3","dialer_node_identity":"id_relay_ok","remark":"OK"},
+  {"id":"r2","target_node_id":"2","target_node_identity":"id_landing","dialer_node_id":"9","dialer_node_identity":"id_relay_gone","remark":"Gone"}
+]'
+dbus set ss_basic_shunt_rules="$(fss_b64_encode "$rules_json")"
+
+sub_apply_shunt_reference_rewrite
+
+printf 'DEFAULT=%s|%s\n' "$(dbus get ss_basic_shunt_default_node)" "$(dbus get ss_basic_shunt_default_dialer_node)"
+printf 'RULES=%s\n' "$(fss_b64_decode "$(dbus get ss_basic_shunt_rules)")"
+printf 'NOTICES=%s\n' "$(tr '\n' ';' < "$DIR/notices.log")"
+""")
+        lines = dict(line.split("=", 1) for line in result.strip().splitlines())
+        self.assertEqual(lines["DEFAULT"], "12|14")
+        rules = json.loads(lines["RULES"])
+        self.assertEqual(rules[0]["target_node_id"], "12")
+        self.assertEqual(rules[0]["dialer_node_id"], "13")
+        self.assertEqual(rules[0]["dialer_node_identity"], "id_relay_ok")
+        # Deleted branch dialer clears numeric ID while preserving identity (Fail-Closed on runtime)
+        self.assertEqual(rules[1]["dialer_node_id"], "")
+        self.assertEqual(rules[1]["dialer_node_identity"], "id_relay_gone")
+        self.assertIn("shunt_rule_dialer|9", lines["NOTICES"])
+
+    def test_web_ui_shunt_branch_dialer_validation_render_and_stats_tag(self):
+        js_check = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const html = fs.readFileSync(process.argv[1], 'utf8');
+function extractFn(name) {
+    const start = html.indexOf('function ' + name + '(');
+    assert.notEqual(start, -1, 'Missing function ' + name);
+    let depth = 0, inStr = '', esc = false, started = false;
+    for (let i = start; i < html.length; i++) {
+        const ch = html[i];
+        if (inStr) {
+            if (esc) { esc = false; continue; }
+            if (ch === '\\') { esc = true; continue; }
+            if (ch === inStr) inStr = '';
+            continue;
+        }
+        if (ch === '"' || ch === "'") { inStr = ch; continue; }
+        if (ch === '{') { depth++; started = true; }
+        else if (ch === '}') {
+            depth--;
+            if (started && depth === 0) return html.slice(start, i + 1);
+        }
+    }
+    throw new Error('Unclosed function ' + name);
+}
+const fns = [
+    'is_shunt_direct_target',
+    'is_shunt_reject_target',
+    'is_shunt_dialer_none',
+    'is_shunt_dialer_unresolved',
+    'normalize_shunt_dialer_fields',
+    'is_node_type_chain_supported',
+    'is_node_id_chain_supported',
+    'get_node_dialer_raw_meta',
+    'validate_chain_dialer_selection',
+    'validate_shunt_branch_dialer',
+    'get_shunt_dialer_inherit_hint',
+    'render_shunt_dialer_select_options',
+    'render_shunt_dialer_select',
+    'get_shunt_branch_dialer_display',
+    'get_shunt_stats_tag',
+    'should_touch_shunt_rule_ts',
+    'resolve_config_submit_action',
+];
+const code = fns.map(extractFn).join('\n');
+const confs = {
+    '1': { type: '4', name: 'Relay1' },
+    '2': { type: '4', name: 'Landing', _dialer_proxy: '4' },
+    '3': { type: '4', name: 'CycleNode', _dialer_proxy: '2' },
+    '4': { type: '4', name: 'DefaultRelay' },
+};
+const ctx = vm.createContext({
+    SHUNT_DIRECT_TARGET: 'DIRECT',
+    SHUNT_REJECT_TARGET: 'REJECT',
+    SHUNT_DIALER_NONE: 'NONE',
+    SHUNT_DIALER_UNRESOLVED: 'UNRESOLVED',
+    PARTIAL_RELOAD_KEY_SCOPES: {},
+    $: { trim: s => String(s || '').trim() },
+    confs,
+    db_ss: {
+        ss_basic_status: '1',
+        ss_basic_mode: '7',
+        ss_basic_shunt_rule_ts: '100',
+        ss_basic_shunt_default_dialer_node: '',
+    },
+    E: id => {
+        if (id === 'ss_basic_enable') return { checked: true };
+        if (id === 'ss_basic_mode') return { value: '7' };
+        if (id === 'ss_basic_shunt_hot_reload') return { checked: true };
+        return null;
+    },
+    htmlEscape: s => String(s || ''),
+    resolve_node_id: id => confs[String(id)] ? String(id) : '',
+    resolve_node_id_by_identity: () => '',
+    get_node_identity: id => confs[String(id)] ? ('ident_' + id) : '',
+    get_shunt_supported_target_nodes: () => Object.keys(confs).map(id => ({ id, label: confs[id].name })),
+});
+vm.runInContext(code, ctx);
+
+// Stats tags for each branch dialer mode
+assert.equal(ctx.get_shunt_stats_tag('2', ''), 'proxy2');
+assert.equal(ctx.get_shunt_stats_tag('2', '1'), 'proxy2_d1');
+assert.equal(ctx.get_shunt_stats_tag('2', 'NONE'), 'proxy2_d0');
+assert.equal(ctx.get_shunt_stats_tag('DIRECT', ''), 'direct');
+
+// Validation: valid override, NONE override, self-loop, cross-branch cycle, unresolved
+assert.equal(ctx.validate_shunt_branch_dialer('2', '1', '').ok, true);
+assert.equal(ctx.validate_shunt_branch_dialer('2', 'NONE', '').ok, true);
+assert.equal(ctx.validate_shunt_branch_dialer('2', '2', '').ok, false);
+assert.equal(ctx.validate_shunt_branch_dialer('2', '3', '').ok, false);
+assert.equal(ctx.validate_shunt_branch_dialer('2', 'UNRESOLVED', '').ok, false);
+assert.equal(ctx.validate_shunt_branch_dialer('2', '', 'stale_ident').ok, false);
+
+// Select rendering excludes target node itself and shows inherit hint
+const selHtml = ctx.render_shunt_dialer_select('2', '1', 'ident_1', 'shunt_rule_dialer');
+assert.match(selHtml, /节点当前：DefaultRelay/);
+assert.match(selHtml, /value="NONE"/);
+assert.match(selHtml, /value="1" selected/);
+assert.doesNotMatch(selHtml, /value="2"/);
+
+// Fallback dialer changes touch rule_ts and trigger start_shunt_hot reload
+assert.equal(ctx.should_touch_shunt_rule_ts({ ss_basic_shunt_default_dialer_node: '1' }), true);
+assert.equal(ctx.resolve_config_submit_action({ ss_basic_shunt_default_dialer_node: '1', ss_basic_shunt_default_dialer_node_identity: 'ident_1' }), 'start_shunt_hot');
+"""
+        res = subprocess.run(["node", "-e", js_check, str(WEB_ASP_PATH)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

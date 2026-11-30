@@ -4191,7 +4191,7 @@ EOF
 
 validate_chain_proxy_preflight() {
 	local cur_id="${ssconf_basic_node:-}"
-	local default_target="" webrtc_target="" rule_targets="" target="" checked=" "
+	local default_target="" webrtc_target="" ipv6_target="" rule_targets="" target="" base_id="" dialer_ov="" checked=" "
 
 	[ -n "${cur_id}" ] || cur_id="$(fss_get_current_node_id)" || return 1
 	if ! fss_chain_resolve_node_hops "${cur_id}" >/dev/null; then
@@ -4201,21 +4201,41 @@ validate_chain_proxy_preflight() {
 	[ "${ss_basic_mode}" = "7" ] || return 0
 	fss_require_shunt_lib || return 1
 	rule_targets="$(fss_shunt_prepare_runtime list_targets)" || return 1
-	default_target="$(fss_shunt_get_effective_default_target)" || return 1
+	if type fss_shunt_get_effective_default_spec >/dev/null 2>&1; then
+		default_target="$(fss_shunt_get_effective_default_spec)" || return 1
+	else
+		default_target="$(fss_shunt_get_effective_default_target)" || return 1
+	fi
 	webrtc_target="$(fss_shunt_get_webrtc_proxy_target)" || return 1
+	if type fss_shunt_get_ipv6_proxy_target >/dev/null 2>&1; then
+		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)" || ipv6_target=""
+	fi
 	checked=" ${cur_id} "
 	while IFS= read -r target; do
 		[ -n "${target}" ] || continue
 		case "${checked}" in *" ${target} "*) continue ;; esac
 		checked="${checked}${target} "
 		fss_shunt_target_is_special "${target}" && continue
-		if ! fss_chain_resolve_node_hops "${target}" >/dev/null; then
-			echo_date "❌分流节点 #${target} 链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
-			return 1
+		base_id="${target%%:*}"
+		dialer_ov=""
+		case "${target}" in
+		*:*) dialer_ov="${target#*:}" ;;
+		esac
+		if type fss_chain_resolve_target_hops >/dev/null 2>&1; then
+			if ! fss_chain_resolve_target_hops "${base_id}" "${dialer_ov}" >/dev/null; then
+				echo_date "❌分流节点 #${target} 链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
+				return 1
+			fi
+		else
+			if ! fss_chain_resolve_node_hops "${base_id}" >/dev/null; then
+				echo_date "❌分流节点 #${target} 链式代理启动前校验失败：${FSS_CHAIN_ERROR_REASON}"
+				return 1
+			fi
 		fi
 	done <<-EOF
 ${default_target}
 ${webrtc_target}
+${ipv6_target}
 ${rule_targets}
 EOF
 	return 0

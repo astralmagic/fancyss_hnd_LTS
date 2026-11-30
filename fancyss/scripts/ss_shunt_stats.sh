@@ -156,7 +156,7 @@ collect_stats_payload() {
 	fi
 	run "${xray_bin}" api statsquery --server="${XRAY_API_SERVER}" 2>/dev/null | awk '
 	function flush_stat(tag, uplink, downlink, total, first_item) {
-		if (tag == "" || (tag !~ /^proxy[0-9]+$/ && tag != "direct")) {
+		if (tag == "" || (tag !~ /^proxy[0-9]+(_d[0-9]+)?$/ && tag != "direct")) {
 			return
 		}
 		uplink += 0
@@ -201,10 +201,10 @@ collect_stats_payload() {
 		proxy_down = 0
 		printf "{\"ok\":1,\"enabled\":1,\"updated_at\":%d,\"summary\":{\"total_uplink\":", systime()
 		for (tag in uplink) {
-			if (tag ~ /^proxy[0-9]+$/) proxy_up += uplink[tag]
+			if (tag ~ /^proxy[0-9]+(_d[0-9]+)?$/) proxy_up += uplink[tag]
 		}
 		for (tag in downlink) {
-			if (tag ~ /^proxy[0-9]+$/) proxy_down += downlink[tag]
+			if (tag ~ /^proxy[0-9]+(_d[0-9]+)?$/) proxy_down += downlink[tag]
 		}
 		printf "%.0f,\"total_downlink\":%.0f,\"total_traffic\":%.0f,\"traffic_ready\":1,\"connection_count\":\"\",\"connection_text\":\"\"},\"stats\":{", proxy_up, proxy_down, proxy_up + proxy_down
 		for (tag in uplink) {

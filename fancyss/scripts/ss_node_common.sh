@@ -5092,6 +5092,110 @@ ${cur_id}"
 	return 0
 }
 
+fss_chain_resolve_target_hops() {
+	local target_id="$1"
+	local dialer_override="${2:-}"
+	local max_hops="${3:-8}"
+	local target_name=""
+	local target_type=""
+	local dialer_name=""
+	local dialer_type=""
+	local sub_hops=""
+	local hop=""
+	local sub_max=1
+
+	FSS_CHAIN_ERROR_CODE=""
+	FSS_CHAIN_ERROR_REASON=""
+	FSS_CHAIN_RESOLVED_HOPS=""
+
+	[ -n "${target_id}" ] || {
+		FSS_CHAIN_ERROR_CODE="missing_start"
+		FSS_CHAIN_ERROR_REASON="未指定待解析的节点ID"
+		return 1
+	}
+	if [ -z "${dialer_override}" ]; then
+		fss_chain_resolve_node_hops "${target_id}" "${max_hops}"
+		return $?
+	fi
+	if ! fss_node_exists "${target_id}"; then
+		FSS_CHAIN_ERROR_CODE="missing_node"
+		FSS_CHAIN_ERROR_REASON="节点 #${target_id} 不存在"
+		return 1
+	fi
+	case "$(printf '%s' "${dialer_override}" | tr '[:lower:]' '[:upper:]')" in
+	NONE)
+		FSS_CHAIN_RESOLVED_HOPS="${target_id}"
+		printf '%s\n' "${target_id}"
+		return 0
+		;;
+	UNRESOLVED)
+		target_name="$(fss_get_node_field_plain "${target_id}" "name" 2>/dev/null)"
+		FSS_CHAIN_ERROR_CODE="unresolved"
+		FSS_CHAIN_ERROR_REASON="分流分支为节点 #${target_id}${target_name:+（${target_name}）} 指定的前置代理已失效或不存在，为防止直连暴露真实IP已拒绝生效"
+		return 1
+		;;
+	esac
+	case "${dialer_override}" in
+	*[!0-9]*)
+		target_name="$(fss_get_node_field_plain "${target_id}" "name" 2>/dev/null)"
+		FSS_CHAIN_ERROR_CODE="invalid_dialer"
+		FSS_CHAIN_ERROR_REASON="分流分支为节点 #${target_id}${target_name:+（${target_name}）} 指定的前置代理参数无效（${dialer_override}）"
+		return 1
+		;;
+	esac
+	if ! fss_node_is_xray_chain_supported "${target_id}"; then
+		target_name="$(fss_get_node_field_plain "${target_id}" "name" 2>/dev/null)"
+		target_type="$(fss_get_node_field_plain "${target_id}" "type" 2>/dev/null)"
+		FSS_CHAIN_ERROR_CODE="unsupported_protocol"
+		FSS_CHAIN_ERROR_REASON="节点 #${target_id}${target_name:+（${target_name}）}（type=${target_type}）不是 Xray 原生支持协议（或启用了 SS tls obfs），不支持链式代理"
+		return 1
+	fi
+	if [ "${dialer_override}" = "${target_id}" ]; then
+		target_name="$(fss_get_node_field_plain "${target_id}" "name" 2>/dev/null)"
+		FSS_CHAIN_ERROR_CODE="cycle"
+		FSS_CHAIN_ERROR_REASON="检测到链式代理环路：分流分支前置代理不能指向节点自身 #${target_id}${target_name:+（${target_name}）}"
+		return 1
+	fi
+	if ! fss_node_exists "${dialer_override}"; then
+		target_name="$(fss_get_node_field_plain "${target_id}" "name" 2>/dev/null)"
+		FSS_CHAIN_ERROR_CODE="missing_dialer"
+		FSS_CHAIN_ERROR_REASON="分流分支为节点 #${target_id}${target_name:+（${target_name}）} 指定的前置代理节点 #${dialer_override} 不存在，为防止直连暴露真实IP已拒绝生效"
+		return 1
+	fi
+	if ! fss_node_is_xray_chain_supported "${dialer_override}"; then
+		dialer_name="$(fss_get_node_field_plain "${dialer_override}" "name" 2>/dev/null)"
+		dialer_type="$(fss_get_node_field_plain "${dialer_override}" "type" 2>/dev/null)"
+		FSS_CHAIN_ERROR_CODE="unsupported_protocol"
+		FSS_CHAIN_ERROR_REASON="分流分支前置代理节点 #${dialer_override}${dialer_name:+（${dialer_name}）}（type=${dialer_type}）不是 Xray 原生支持协议（或启用了 SS tls obfs），不支持作为链式代理前置节点"
+		return 1
+	fi
+	sub_max=$((max_hops - 1))
+	if [ "${sub_max}" -lt 1 ]; then
+		FSS_CHAIN_ERROR_CODE="max_depth"
+		FSS_CHAIN_ERROR_REASON="链式代理跳数超过上限（最多 ${max_hops} 跳）"
+		return 1
+	fi
+	fss_chain_resolve_node_hops "${dialer_override}" "${sub_max}" >/dev/null || return 1
+	sub_hops="${FSS_CHAIN_RESOLVED_HOPS}"
+	while IFS= read -r hop
+	do
+		[ -n "${hop}" ] || continue
+		if [ "${hop}" = "${target_id}" ]; then
+			target_name="$(fss_get_node_field_plain "${target_id}" "name" 2>/dev/null)"
+			FSS_CHAIN_ERROR_CODE="cycle"
+			FSS_CHAIN_ERROR_REASON="检测到链式代理环路：节点 #${target_id}${target_name:+（${target_name}）} 在分流分支前置链路中被重复引用"
+			FSS_CHAIN_RESOLVED_HOPS=""
+			return 1
+		fi
+	done <<-EOF
+${sub_hops}
+EOF
+	FSS_CHAIN_RESOLVED_HOPS="${target_id}
+${sub_hops}"
+	printf '%s\n' "${FSS_CHAIN_RESOLVED_HOPS}"
+	return 0
+}
+
 fss_chain_format_path_label() {
 	local start_id="$1"
 	local hops=""
@@ -5176,7 +5280,7 @@ fss_xray_inject_dialer_proxy_to_outbound_file() {
 				and ((.protocol // "") != "freedom")
 				and ((.protocol // "") != "blackhole")
 				and ((.protocol // "") != "dns")
-				and ($cur_dp == "" or $ow == "1" or ($cur_dp | test("^proxy[0-9]+$"))) then
+				and ($cur_dp == "" or $ow == "1" or ($cur_dp | test("^proxy[0-9]+(_d[0-9]+)?$"))) then
 				.streamSettings = ((.streamSettings // {}) | if type == "object" then . else {} end)
 				| .streamSettings.sockopt = (((.streamSettings.sockopt // {}) | if type == "object" then . else {} end) + {"dialerProxy": $dp})
 			else
@@ -5199,7 +5303,7 @@ fss_xray_clear_external_dialer_proxy_from_outbound_file() {
 
 	[ -s "${out_file}" ] || return 2
 	jq_bin="$(fss_pick_jq_bin)" || return 1
-	if ! "${jq_bin}" -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+$")' "${out_file}" >/dev/null 2>&1; then
+	if ! "${jq_bin}" -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+(_d[0-9]+)?$")' "${out_file}" >/dev/null 2>&1; then
 		return 2
 	fi
 	tmp_file="${out_file}.clrdp.$$"
