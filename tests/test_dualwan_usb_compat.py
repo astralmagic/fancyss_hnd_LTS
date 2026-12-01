@@ -19,6 +19,7 @@ BASE_WAN_FUNCTIONS = "\n".join(
     for name in (
         "__valid_ip",
         "fss_is_valid_wan_ipv4",
+        "fss_wan_configured_ifaces",
         "fss_wan_default_ipv4_ifaces",
         "fss_wan_unit_order",
         "fss_filter_valid_dns_list",
@@ -149,7 +150,7 @@ check_chn_public_ip
             self.assertNotIn("0.0.0.0", res.stdout)
 
     def test_fail_closed_without_realip_resolves_via_wan1_dns_and_binds_eth2(self):
-        nv = dict(RT_BE58_GO_USB_NVRAM, wan1_realip_ip="")
+        nv = dict(RT_BE58_GO_USB_NVRAM, wan1_realip_ip="", wan0_realip_ip="198.51.100.9")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             chnroute = root / "chnroute.txt"
@@ -229,7 +230,7 @@ ip() {{
 run() {{ return 1; }}
 FSS_FAIL_CLOSED_RESTART={fail_closed}
 IPV4_PROBE_RESOLV_FILE="/nonexistent"
-REMOTE_IP_OUT=""
+REMOTE_IP_OUT="null"
 check_chn_public_ip
 """
                 )
@@ -259,7 +260,9 @@ check_chn_public_ip
                 + r"""
 ip() {
     if [ "$1" = "-4" ] && [ "$2" = "route" ]; then
-        printf 'default via 192.168.42.129 dev usb0\n'
+        printf 'default dev tun11\ndefault via 192.168.42.129 dev usb0\n'
+    elif [ "$1 $2 $5" = "-4 addr tun11" ]; then
+        printf '    inet 10.8.0.2/24 scope global tun11\n'
     elif [ "$1" = "-4" ] && [ "$2" = "addr" ] && [ "$5" = "usb0" ]; then
         printf '33: usb0: <UP>\n    inet 192.168.42.50/24 brd 192.168.42.255 scope global usb0\n'
     fi
@@ -347,7 +350,7 @@ smartdns_get_wan_dns_raw
                 with self.subTest(case=name):
                     nv = dict(RT_BE58_GO_USB_NVRAM, **nv_overrides)
                     script = (
-                        SSCONFIG_WAN_FUNCTIONS
+                        BASE_WAN_FUNCTIONS + "\n" + SSCONFIG_WAN_FUNCTIONS
                         + nvram_mock(nv)
                         + f"""
 ip() {{ printf '%s\\n' '{routes}'; }}
@@ -438,6 +441,7 @@ exit "$rc"
 
         for case_name, nv, expected_1, expected_2 in (
             ("wan1_active_usb", RT_BE58_GO_USB_NVRAM, "192.168.0.1", ""),
+            ("wan1_missing_flags", dict(RT_BE58_GO_USB_NVRAM, wan_unit="", wan0_primary="", wan1_primary=""), "192.168.0.1", ""),
             (
                 "wan1_fallback_to_wan_dns",
                 dict(RT_BE58_GO_USB_NVRAM, wan1_dns="", wan1_dns_r="", wan_dns="114.114.114.114 223.5.5.5"),

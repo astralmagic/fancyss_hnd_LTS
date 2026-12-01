@@ -767,12 +767,27 @@ fss_is_valid_wan_ipv4() {
 	'
 }
 
+fss_wan_configured_ifaces() {
+	local u
+	for u do
+		nvram get "wan${u}_gw_ifname" 2>/dev/null
+		nvram get "wan${u}_pppoe_ifname" 2>/dev/null
+		nvram get "wan${u}_ifname" 2>/dev/null
+	done
+	nvram get usb_modem_act_dev 2>/dev/null
+}
+
 fss_wan_default_ipv4_ifaces() {
-	ip -4 route show default 2>/dev/null | awk '
+	local wan_ifaces="$(fss_wan_configured_ifaces 0 1)"
+	ip -4 route show default 2>/dev/null | awk -v names="${wan_ifaces}" '
+		BEGIN {
+			n = split(names, list, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) wan[list[i]] = 1
+		}
 		$1 == "default" {
 			in_default = 1
 			for (i = 2; i < NF; i++) {
-				if ($i == "dev" && $(i + 1) != "" && !seen[$(i + 1)]++) {
+				if ($i == "dev" && ($(i + 1) in wan) && !seen[$(i + 1)]++) {
 					print $(i + 1)
 				}
 			}
@@ -780,7 +795,7 @@ fss_wan_default_ipv4_ifaces() {
 		}
 		in_default && $1 == "nexthop" {
 			for (i = 2; i < NF; i++) {
-				if ($i == "dev" && $(i + 1) != "" && !seen[$(i + 1)]++) {
+				if ($i == "dev" && ($(i + 1) in wan) && !seen[$(i + 1)]++) {
 					print $(i + 1)
 				}
 			}
@@ -916,13 +931,7 @@ fss_get_active_wan_ipaddr_with_src() {
 	fi
 	cand_ifaces="$({
 		fss_wan_default_ipv4_ifaces 2>/dev/null
-		nvram get usb_modem_act_dev 2>/dev/null
-		for u in $(fss_wan_unit_order); do
-			nvram get "wan${u}_gw_ifname" 2>/dev/null
-			nvram get "wan${u}_pppoe_ifname" 2>/dev/null
-			nvram get "wan${u}_ifname" 2>/dev/null
-		done
-		printf 'ppp0\neth0\n'
+		fss_wan_configured_ifaces $(fss_wan_unit_order)
 	} | awk 'NF && !seen[$0]++')"
 	for iface in ${cand_ifaces}; do
 		case "${iface}" in
@@ -943,14 +952,15 @@ fss_get_active_wan_ipaddr() {
 
 fss_get_active_wan_realip_with_src() {
 	local u="" val=""
-	for u in $(fss_wan_unit_order); do
-		val="$(nvram get "wan${u}_realip_ip" 2>/dev/null)"
-		if fss_is_valid_wan_ipv4 "${val}"; then
-			printf '%s|%s\n' "${val}" "nvram: wan${u}_realip_ip"
-			return 0
-		fi
-	done
-	return 1
+	u="$(fss_wan_unit_order | head -n 1)"
+	[ -n "${u}" ] || return 1
+	case "$(nvram get "wan${u}_state_t" 2>/dev/null)" in
+	""|2) ;;
+	*) return 1 ;;
+	esac
+	val="$(nvram get "wan${u}_realip_ip" 2>/dev/null)"
+	fss_is_valid_wan_ipv4 "${val}" || return 1
+	printf '%s|%s\n' "${val}" "nvram: wan${u}_realip_ip"
 }
 
 fss_get_active_wan_netmask() {

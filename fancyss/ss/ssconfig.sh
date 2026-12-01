@@ -475,37 +475,7 @@ check_time(){
 
 # 只选固件 WAN 对应的默认路由，避免通过 VPN 或局域网接口得到假阳性。
 ipv4_probe_wan_iface() {
-	local unit
-	{
-		for unit in 0 1; do
-			nvram get "wan${unit}_gw_ifname" 2>/dev/null
-			nvram get "wan${unit}_pppoe_ifname" 2>/dev/null
-			nvram get "wan${unit}_ifname" 2>/dev/null
-		done
-		nvram get usb_modem_act_dev 2>/dev/null
-		printf '__FSS_ROUTES__\n'
-		ip -4 route show default 2>/dev/null
-	} | awk '
-		!in_routes {
-			if ($0 == "__FSS_ROUTES__") { in_routes = 1; next }
-			if (NF == 1 && $1 != "") wan[$1] = 1
-			next
-		}
-		$1 == "default" {
-			in_default = 1
-			for (i = 2; i < NF; i++) {
-				if ($i == "dev" && ($(i+1) in wan)) { print $(i+1); exit }
-			}
-			next
-		}
-		in_default && $1 == "nexthop" {
-			for (i = 2; i < NF; i++) {
-				if ($i == "dev" && ($(i+1) in wan)) { print $(i+1); exit }
-			}
-			next
-		}
-		{ in_default = 0 }
-	'
+	fss_wan_default_ipv4_ifaces | head -n 1
 }
 
 # 收集可直连的 IPv4 DNS，避免 Fail-Closed 重启期间 127.0.0.1 或 router ipset 劫持导致域名解析失败。
@@ -1103,24 +1073,12 @@ check_chn_public_ip(){
 	local ROUTER_IP_WAN="${ROUTER_IP_WAN:-}" ROUTER_IP_WAN_SRC=""
 
 	# 5.1 检测路由器公网出口IPV4地址
-	if [ -z "${REMOTE_IP_OUT}" ] || [ "${REMOTE_IP_OUT}" = "null" ] || [ "${REMOTE_IP_OUT}" = "0.0.0.0" ];then
-		if type fss_get_active_wan_realip_with_src >/dev/null 2>&1; then
-			realip_pair="$(fss_get_active_wan_realip_with_src 2>/dev/null)" || realip_pair=""
-			if [ -n "${realip_pair}" ]; then
-				REMOTE_IP_OUT="${realip_pair%%|*}"
-				REMOTE_IP_OUT_SRC="${realip_pair#*|}"
-			fi
-		else
-			REMOTE_IP_OUT="$(nvram get wan0_realip_ip 2>/dev/null)"
-			REMOTE_IP_OUT="$(__valid_ip "${REMOTE_IP_OUT}")"
-			REMOTE_IP_OUT_SRC="nvram: wan0_realip_ip"
-			if [ -z "${REMOTE_IP_OUT}" ] || [ "${REMOTE_IP_OUT}" = "0.0.0.0" ]; then
-				REMOTE_IP_OUT="$(nvram get wan1_realip_ip 2>/dev/null)"
-				REMOTE_IP_OUT="$(__valid_ip "${REMOTE_IP_OUT}")"
-				REMOTE_IP_OUT_SRC="nvram: wan1_realip_ip"
-			fi
-		fi
-		[ "${REMOTE_IP_OUT}" = "0.0.0.0" ] && REMOTE_IP_OUT=""
+	if ! fss_is_valid_wan_ipv4 "${REMOTE_IP_OUT}"; then
+		REMOTE_IP_OUT=""
+		realip_pair="$(fss_get_active_wan_realip_with_src)" && {
+			REMOTE_IP_OUT="${realip_pair%%|*}"
+			REMOTE_IP_OUT_SRC="${realip_pair#*|}"
+		}
 	fi
 
 	if [ -z "${REMOTE_IP_OUT}" ];then
