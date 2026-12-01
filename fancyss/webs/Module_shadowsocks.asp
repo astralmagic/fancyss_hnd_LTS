@@ -18330,21 +18330,62 @@ function toggleKeyMask(o, show){
 															]);
 															// chinadns-ng preset DNS servers moved to /res/dns_servers.json.js
 
-														var isp_dns_raw='<% nvram_get("wan0_dns"); %>';
-														if(!isp_dns_raw){
-															var isp_dns_raw='<% nvram_get("wan0_dns_r"); %>';
+														var isp_wan_unit='<% nvram_get("wan_unit"); %>';
+														var isp_wan0_primary='<% nvram_get("wan0_primary"); %>';
+														var isp_wan1_primary='<% nvram_get("wan1_primary"); %>';
+														var isp_wan1_first=false;
+														if (isp_wan0_primary === "1" || isp_wan1_primary === "1") {
+															isp_wan1_first=isp_wan0_primary !== "1";
+														} else if (isp_wan_unit === "0" || isp_wan_unit === "1") {
+															isp_wan1_first=isp_wan_unit === "1";
+														} else {
+															function usableWanAddress(ip) {
+																var octets=ip.split(".");
+																return octets.length === 4 && octets.every(function(o) { return /^\d+$/.test(o) && Number(o) <= 255; }) && Number(octets[0]) !== 127 && ip !== "0.0.0.0";
+															}
+															var wan0Address=usableWanAddress('<% nvram_get("wan0_ipaddr"); %>');
+															var wan1Address=usableWanAddress('<% nvram_get("wan1_ipaddr"); %>');
+															var wan0Up=wan0Address && '<% nvram_get("wan0_state_t"); %>' === "2";
+															var wan1Up=wan1Address && '<% nvram_get("wan1_state_t"); %>' === "2";
+															isp_wan1_first=wan0Up !== wan1Up ? wan1Up : wan1Address && !wan0Address;
 														}
-														if(!isp_dns_raw){
-															var isp_dns_raw='<% nvram_get("wan_dns"); %>';
+														var isp_dns_candidates=isp_wan1_first ? [
+															'<% nvram_get("wan1_dns"); %>',
+															'<% nvram_get("wan1_dns_r"); %>',
+															'<% nvram_get("wan1_xdns"); %>',
+															'<% nvram_get("wan_dns"); %>',
+															'<% nvram_get("wan0_dns"); %>',
+															'<% nvram_get("wan0_dns_r"); %>',
+															'<% nvram_get("wan0_xdns"); %>'
+														] : [
+															'<% nvram_get("wan0_dns"); %>',
+															'<% nvram_get("wan0_dns_r"); %>',
+															'<% nvram_get("wan0_xdns"); %>',
+															'<% nvram_get("wan_dns"); %>',
+															'<% nvram_get("wan1_dns"); %>',
+															'<% nvram_get("wan1_dns_r"); %>',
+															'<% nvram_get("wan1_xdns"); %>'
+														];
+														var isp_dns_list=[];
+														for(var isp_i=0; isp_i<isp_dns_candidates.length; isp_i++){
+															var isp_tokens=String(isp_dns_candidates[isp_i] || "").trim().split(/\s+/);
+															var isp_filtered=[];
+															for(var isp_j=0; isp_j<isp_tokens.length; isp_j++){
+																var isp_t=isp_tokens[isp_j];
+																if(!isp_t || isp_t === "0.0.0.0" || isp_t === "127.0.0.1" || isp_t.indexOf("127.") === 0) continue;
+																if(isp_filtered.indexOf(isp_t) === -1) isp_filtered.push(isp_t);
+															}
+															if(isp_filtered.length){
+																isp_dns_list=isp_filtered;
+																break;
+															}
 														}
-														if(!isp_dns_raw){
-															var isp_dns_raw='<% nvram_get("wan0_xdns"); %>';
+														if(!isp_dns_list.length){
+															isp_dns_list=["223.5.5.5", "223.6.6.6"];
 														}
-														if(!isp_dns_raw){
-															var isp_dns_raw="223.5.5.5 223.6.6.6";
-														}
-														var isp_dns_1=isp_dns_raw.split(" ")[0];
-														var isp_dns_2=isp_dns_raw.split(" ")[1];
+														var isp_dns_raw=isp_dns_list.join(" ");
+														var isp_dns_1=isp_dns_list[0];
+														var isp_dns_2=isp_dns_list[1];
 														validator.ipv4_addr(isp_dns_1);
 														if(isp_dns_1 && isp_dns_2){
 															var ispDNS = {

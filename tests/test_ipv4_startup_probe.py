@@ -5,12 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_partial_reload import SSCONFIG_PATH, extract_shell_function
+from test_partial_reload import ROOT, SSCONFIG_PATH, extract_shell_function
 
 
 HUAWEI = "http://connectivitycheck.platform.hicloud.com/generate_204"
 XIAOMI = "http://connect.rom.miui.com/generate_204"
-FUNCTIONS = "\n".join(extract_shell_function(SSCONFIG_PATH, name) for name in (
+WAN_BASE = ROOT / "fancyss/scripts/ss_base.sh"
+FUNCTIONS = "\n".join(extract_shell_function(WAN_BASE, name) for name in (
+    "fss_wan_configured_ifaces", "fss_wan_default_ipv4_ifaces",
+)) + "\n" + "\n".join(extract_shell_function(SSCONFIG_PATH, name) for name in (
     "ipv4_probe_wan_iface", "ipv4_probe_dns_servers", "ipv4_probe_resolve_host",
     "check_internet4", "check_internet",
 ))

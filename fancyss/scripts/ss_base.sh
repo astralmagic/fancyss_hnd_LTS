@@ -751,6 +751,238 @@ __valid_ip46() {
 	fi
 }
 
+fss_is_valid_wan_ipv4() {
+	local ip="$1"
+	[ -n "${ip}" ] || return 1
+	printf '%s\n' "${ip}" | awk '
+		{
+			n = split($0, o, ".")
+			if (n != 4) exit 1
+			for (i = 1; i <= 4; i++) {
+				if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) exit 1
+			}
+			if ($0 == "0.0.0.0" || o[1] + 0 == 127) exit 1
+			exit 0
+		}
+	'
+}
+
+fss_wan_configured_ifaces() {
+	local u
+	for u do
+		nvram get "wan${u}_gw_ifname" 2>/dev/null
+		nvram get "wan${u}_pppoe_ifname" 2>/dev/null
+		nvram get "wan${u}_ifname" 2>/dev/null
+	done
+	nvram get usb_modem_act_dev 2>/dev/null
+}
+
+fss_wan_default_ipv4_ifaces() {
+	local wan_ifaces="$(fss_wan_configured_ifaces 0 1)"
+	ip -4 route show default 2>/dev/null | awk -v names="${wan_ifaces}" '
+		BEGIN {
+			n = split(names, list, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) wan[list[i]] = 1
+		}
+		$1 == "default" {
+			in_default = 1
+			for (i = 2; i < NF; i++) {
+				if ($i == "dev" && ($(i + 1) in wan) && !seen[$(i + 1)]++) {
+					print $(i + 1)
+				}
+			}
+			next
+		}
+		in_default && $1 == "nexthop" {
+			for (i = 2; i < NF; i++) {
+				if ($i == "dev" && ($(i + 1) in wan) && !seen[$(i + 1)]++) {
+					print $(i + 1)
+				}
+			}
+			next
+		}
+		{ in_default = 0 }
+	'
+}
+
+fss_wan_unit_order() {
+	local u="" wan_unit="" def_ifaces="" iface="" dev="" ip_val=""
+	def_ifaces="$(fss_wan_default_ipv4_ifaces 2>/dev/null)"
+	{
+		for u in 0 1; do
+			[ "$(nvram get "wan${u}_primary" 2>/dev/null)" = "1" ] && printf '%s\n' "${u}"
+		done
+		wan_unit="$(nvram get wan_unit 2>/dev/null)"
+		case "${wan_unit}" in
+		0|1) printf '%s\n' "${wan_unit}" ;;
+		esac
+		if [ -n "${def_ifaces}" ]; then
+			for u in 0 1; do
+				for dev in \
+					"$(nvram get "wan${u}_gw_ifname" 2>/dev/null)" \
+					"$(nvram get "wan${u}_pppoe_ifname" 2>/dev/null)" \
+					"$(nvram get "wan${u}_ifname" 2>/dev/null)"
+				do
+					[ -n "${dev}" ] || continue
+					for iface in ${def_ifaces}; do
+						if [ "${iface}" = "${dev}" ]; then
+							printf '%s\n' "${u}"
+							break 2
+						fi
+					done
+				done
+			done
+		fi
+		for u in 0 1; do
+			ip_val="$(nvram get "wan${u}_ipaddr" 2>/dev/null)"
+			if [ "$(nvram get "wan${u}_state_t" 2>/dev/null)" = "2" ] && fss_is_valid_wan_ipv4 "${ip_val}"; then
+				printf '%s\n' "${u}"
+			fi
+		done
+		for u in 0 1; do
+			ip_val="$(nvram get "wan${u}_ipaddr" 2>/dev/null)"
+			if fss_is_valid_wan_ipv4 "${ip_val}"; then
+				printf '%s\n' "${u}"
+			fi
+		done
+		printf '0\n1\n'
+	} | awk '!seen[$0]++'
+}
+
+fss_filter_valid_dns_list() {
+	tr ' \t,' '\n\n\n' | awk '
+		{
+			sub(/[#@].*$/, "", $0)
+			if ($0 == "" || $0 == "0.0.0.0" || $0 == "127.0.0.1" || $0 ~ /^127\./ || $0 == "::" || $0 == "::1") next
+			if ($0 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) {
+				n = split($0, o, ".")
+				bad = 0
+				for (i = 1; i <= 4; i++) {
+					if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) { bad = 1; break }
+				}
+				if (bad) next
+			} else if ($0 !~ /:/) {
+				next
+			}
+			if (!seen[$0]++) print $0
+		}
+	'
+}
+
+fss_get_active_wan_dns_raw() {
+	local u="" raw="" filtered="" first_unit=""
+	for u in $(fss_wan_unit_order); do
+		[ -n "${first_unit}" ] || first_unit="${u}"
+		for raw in \
+			"$(nvram get "wan${u}_dns" 2>/dev/null)" \
+			"$(nvram get "wan${u}_dns_r" 2>/dev/null)" \
+			"$(nvram get "wan${u}_xdns" 2>/dev/null)"
+		do
+			[ -n "${raw}" ] || continue
+			filtered="$(printf '%s\n' "${raw}" | fss_filter_valid_dns_list | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+			if [ -n "${filtered}" ]; then
+				printf '%s\n' "${filtered}"
+				return 0
+			fi
+		done
+		if [ "${u}" = "${first_unit}" ]; then
+			raw="$(nvram get wan_dns 2>/dev/null)"
+			if [ -n "${raw}" ]; then
+				filtered="$(printf '%s\n' "${raw}" | fss_filter_valid_dns_list | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+				if [ -n "${filtered}" ]; then
+					printf '%s\n' "${filtered}"
+					return 0
+				fi
+			fi
+		fi
+	done
+	return 1
+}
+
+fss_get_iface_ipv4() {
+	local iface="$1" ip=""
+	[ -n "${iface}" ] || return 1
+	ip="$(ip -4 addr show dev "${iface}" 2>/dev/null | awk '$1 == "inet" { split($2, a, "/"); print a[1]; exit }')"
+	if fss_is_valid_wan_ipv4 "${ip}"; then
+		printf '%s\n' "${ip}"
+		return 0
+	fi
+	ip="$(ifconfig "${iface}" 2>/dev/null | sed -n '2p' | grep -Eo 'inet addr:([0-9]{1,3}[\.]){3}[0-9]{1,3}' | awk -F ':' '{print $2}')"
+	if fss_is_valid_wan_ipv4 "${ip}"; then
+		printf '%s\n' "${ip}"
+		return 0
+	fi
+	return 1
+}
+
+fss_get_active_wan_ipaddr_with_src() {
+	local u="" val="" iface="" cand_ifaces=""
+	for u in $(fss_wan_unit_order); do
+		val="$(nvram get "wan${u}_ipaddr" 2>/dev/null)"
+		if fss_is_valid_wan_ipv4 "${val}"; then
+			printf '%s|%s\n' "${val}" "nvram get wan${u}_ipaddr"
+			return 0
+		fi
+	done
+	val="$(nvram get wan_ipaddr 2>/dev/null)"
+	if fss_is_valid_wan_ipv4 "${val}"; then
+		printf '%s|%s\n' "${val}" "nvram get wan_ipaddr"
+		return 0
+	fi
+	cand_ifaces="$({
+		fss_wan_default_ipv4_ifaces 2>/dev/null
+		fss_wan_configured_ifaces $(fss_wan_unit_order)
+	} | awk 'NF && !seen[$0]++')"
+	for iface in ${cand_ifaces}; do
+		case "${iface}" in
+		lo|br*) continue ;;
+		esac
+		val="$(fss_get_iface_ipv4 "${iface}")" || continue
+		printf '%s|%s\n' "${val}" "iface ${iface}"
+		return 0
+	done
+	return 1
+}
+
+fss_get_active_wan_ipaddr() {
+	local pair=""
+	pair="$(fss_get_active_wan_ipaddr_with_src 2>/dev/null)" || return 1
+	printf '%s\n' "${pair%%|*}"
+}
+
+fss_get_active_wan_realip_with_src() {
+	local u="" val=""
+	u="$(fss_wan_unit_order | head -n 1)"
+	[ -n "${u}" ] || return 1
+	case "$(nvram get "wan${u}_state_t" 2>/dev/null)" in
+	""|2) ;;
+	*) return 1 ;;
+	esac
+	val="$(nvram get "wan${u}_realip_ip" 2>/dev/null)"
+	fss_is_valid_wan_ipv4 "${val}" || return 1
+	printf '%s|%s\n' "${val}" "nvram: wan${u}_realip_ip"
+}
+
+fss_get_active_wan_netmask() {
+	local u="" mask="" ip_val=""
+	for u in $(fss_wan_unit_order); do
+		ip_val="$(nvram get "wan${u}_ipaddr" 2>/dev/null)"
+		mask="$(nvram get "wan${u}_netmask" 2>/dev/null)"
+		if fss_is_valid_wan_ipv4 "${ip_val}" && [ -n "${mask}" ] && [ "${mask}" != "0.0.0.0" ]; then
+			printf '%s\n' "${mask}"
+			return 0
+		fi
+	done
+	for u in $(fss_wan_unit_order); do
+		mask="$(nvram get "wan${u}_netmask" 2>/dev/null)"
+		if [ -n "${mask}" ] && [ "${mask}" != "0.0.0.0" ]; then
+			printf '%s\n' "${mask}"
+			return 0
+		fi
+	done
+	return 1
+}
+
 __valid_port() {
 	local port=$1
 	if [ $(number_test ${port}) != "0" ];then
