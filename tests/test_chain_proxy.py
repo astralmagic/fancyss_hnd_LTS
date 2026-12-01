@@ -1241,6 +1241,8 @@ XRAY_RUNTIME_CONF="$DIR/live.json"
 hot_require_ready() { :; }
 hot_log() { :; }
 hot_replace_default_routes() { echo "$1" >> "$DIR/route-calls"; }
+fss_shunt_get_effective_default_spec() { echo "$1"; }
+fss_shunt_target_outbound_tag() { echo "proxy$1"; }
 bind_node() {
     row="$(fss_v2_get_node_json_by_id "$1" | jq -c --arg next "$2" '._dialer_proxy = $next')"
     dbus set "fss_node_$1=$(fss_b64_encode "$row")"
@@ -1517,6 +1519,7 @@ ss_basic_mode=7
 ss_basic_proxy_ipv6=0
 ss_basic_shunt_default_node=2
 ss_basic_shunt_default_dialer_node=3
+FSS_FAILOVER_TARGET_NODE=2
 FSS_SHUNT_DIRECT_TARGET=DIRECT
 FSS_SHUNT_REJECT_TARGET=REJECT
 FSS_SHUNT_DEFAULT_DIALER_NODE_DBUS_KEY=ss_basic_shunt_default_dialer_node
@@ -1773,6 +1776,16 @@ cat "$ADO_LOG"
             ["proxy4|", "proxy3|proxy4", "proxy2_d3|proxy3"],
         )
 
+    def test_last_shunt_rule_removed_keeps_default_branch_in_hot_state(self):
+        output = self.run_shell({}, [(SHUNT_PATH, ["fss_shunt_write_hot_reload_state"])], r"""
+FSS_SHUNT_RUNTIME_ACTIVE_FILE="$DIR/active.tsv"
+fss_shunt_get_effective_default_spec() { echo '2:3'; }
+fss_shunt_rule_backend() { echo list; }
+fss_shunt_write_hot_reload_state "$DIR/next"
+cat "$DIR/next"
+""")
+        self.assertEqual(output.strip(), "fss_default|2:3|||||append")
+
     def test_shunt_subscription_reconcile_updates_and_fails_closed_branch_dialers(self):
         sub_fns = [
             "sub_parse_shunt_rule_fields",
@@ -1820,23 +1833,31 @@ dbus set ss_basic_shunt_default_node_identity="id_landing"
 dbus set ss_basic_shunt_default_dialer_node="4"
 dbus set ss_basic_shunt_default_dialer_node_identity="id_default_relay"
 rules_json='[
-  {"id":"r1","target_node_id":"2","target_node_identity":"id_landing","dialer_node_id":"3","dialer_node_identity":"id_relay_ok","remark":"OK"},
-  {"id":"r2","target_node_id":"2","target_node_identity":"id_landing","dialer_node_id":"9","dialer_node_identity":"id_relay_gone","remark":"Gone"}
+  {"id":"r1","target_node_id":"2","target_node_identity":"id_landing","dialer_node_id":"3","dialer_node_identity":"id_relay_ok","ipv6_mode":"node","ipv6_node_id":"2","ipv6_node_identity":"id_landing","ipv6_dialer_node_id":"3","ipv6_dialer_node_identity":"id_relay_ok","remark":"OK"},
+  {"id":"r2","target_node_id":"2","target_node_identity":"id_landing","dialer_node_id":"9","dialer_node_identity":"id_relay_gone","remark":"Gone"},
+  {"id":"direct","target_node_id":"DIRECT","remark":"tab\tand\nnewline"}
 ]'
 dbus set ss_basic_shunt_rules="$(fss_b64_encode "$rules_json")"
 
+jq() { echo 1 >> "$DIR/jq-calls"; command jq "$@"; }
 sub_apply_shunt_reference_rewrite
 
+printf 'JQ_CALLS=%s\n' "$(wc -l < "$DIR/jq-calls")"
 printf 'DEFAULT=%s|%s\n' "$(dbus get ss_basic_shunt_default_node)" "$(dbus get ss_basic_shunt_default_dialer_node)"
 printf 'RULES=%s\n' "$(fss_b64_decode "$(dbus get ss_basic_shunt_rules)")"
 printf 'NOTICES=%s\n' "$(tr '\n' ';' < "$DIR/notices.log")"
 """)
         lines = dict(line.split("=", 1) for line in result.strip().splitlines())
         self.assertEqual(lines["DEFAULT"], "12|14")
+        # One batch read, at most one update per changed rule, and one final serialization.
+        self.assertLessEqual(int(lines["JQ_CALLS"]), 4)
         rules = json.loads(lines["RULES"])
         self.assertEqual(rules[0]["target_node_id"], "12")
         self.assertEqual(rules[0]["dialer_node_id"], "13")
         self.assertEqual(rules[0]["dialer_node_identity"], "id_relay_ok")
+        self.assertEqual(rules[0]["ipv6_node_id"], "12")
+        self.assertEqual(rules[0]["ipv6_dialer_node_id"], "13")
+        self.assertEqual(rules[2], {"id": "direct", "target_node_id": "DIRECT", "remark": "tab\tand\nnewline"})
         # Deleted branch dialer clears numeric ID while preserving identity (Fail-Closed on runtime)
         self.assertEqual(rules[1]["dialer_node_id"], "")
         self.assertEqual(rules[1]["dialer_node_identity"], "id_relay_gone")
@@ -1923,6 +1944,11 @@ const ctx = vm.createContext({
     get_shunt_supported_target_nodes: () => Object.keys(confs).map(id => ({ id, label: confs[id].name })),
 });
 vm.runInContext(code, ctx);
+
+// A reused numeric slot must not authorize an unrelated identity.
+const missing = ctx.normalize_shunt_dialer_fields('1', 'deleted-identity');
+assert.equal(missing.unresolved, true);
+assert.equal(ctx.validate_shunt_branch_dialer('2', missing.id, missing.identity).ok, false);
 
 // Stats tags for each branch dialer mode
 assert.equal(ctx.get_shunt_stats_tag('2', ''), 'proxy2');

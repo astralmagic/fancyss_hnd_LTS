@@ -265,6 +265,7 @@ EOF
 }
 
 hot_ensure_targets_loaded() {
+	local targets_file="${1:-${HOT_NEXT_FILE}}"
 	local line tag target_id domain_files ip_files domain_rules ip_rules place
 	local missing_ids_file="${HOT_STATE_DIR}/missing_ids.$$"
 	local unique_ids_file="${HOT_STATE_DIR}/unique_ids.$$"
@@ -282,7 +283,7 @@ hot_ensure_targets_loaded() {
 	local extra_tmp=""
 	local extra_tag=""
 
-	[ -s "${HOT_NEXT_FILE}" ] || return 0
+	[ -s "${targets_file}" ] || return 0
 	: > "${missing_ids_file}" || return 1
 	while IFS='|' read -r tag target_id domain_files ip_files domain_rules ip_rules place
 	do
@@ -300,7 +301,7 @@ hot_ensure_targets_loaded() {
 			rm -f "${missing_ids_file}"
 			return 1
 		fi
-	done < "${HOT_NEXT_FILE}"
+	done < "${targets_file}"
 
 	if [ ! -s "${missing_ids_file}" ]; then
 		rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
@@ -858,16 +859,17 @@ hot_replace_default_routes() {
 	(
 		umask 077
 		target="$1"
+		default_tag="${2:-$1}"
 		work="$(fss_mktemp_dir "${XRAY_RUNTIME_CONF##*/}.switch" "$(dirname "${XRAY_RUNTIME_CONF}")")" || exit 1
 		trap 'rm -rf "${work}"' EXIT
 		trap 'exit 1' INT TERM
 		cp -p "${XRAY_RUNTIME_CONF}" "${work}/previous.json" || exit 1
 		# API 只暴露标签和出站。顺序或内容与磁盘不符时，交由重载重新生成。
 		hot_routes_match_runtime "${work}/previous.json" "${work}/live.json" || exit 1
-		run jq -e --arg target "${target}" '
+		run jq -e --arg target "${target}" --arg fallback "${default_tag}" '
 			def tagged($name): (.ruleTag // "") | test("^fss_" + $name + "(_s_[0-9_]+)?$");
 			.routing.rules as $rules
-			| select(any(.outbounds[]; .tag == $target))
+			| select(any(.outbounds[]; .tag == $target) and any(.outbounds[]; .tag == $fallback))
 			| ($rules | map(select(tagged("in_socks")))) as $socks
 			| ($rules | map(select(tagged("in_dns_udp")))) as $dns
 			| ($rules | map(select(tagged("status_probe")))) as $probe
@@ -879,7 +881,7 @@ hot_replace_default_routes() {
 			| ($rules - $changed) as $other
 			| ($other | map(select(.inboundTag == ["api-in"]))) as $api
 			| .routing.rules = ($api + (($socks + $dns + $probe) | map(.outboundTag = $target))
-			                    + ($other - $api) + ($default | map(.outboundTag = $target)))
+			                    + ($other - $api) + ($default | map(.outboundTag = $fallback)))
 		' "${work}/previous.json" > "${work}/next.json" || exit 1
 
 		assets="$(fss_shunt_xray_asset_dir 2>/dev/null)" || assets=""
@@ -910,7 +912,8 @@ hot_replace_default_routes() {
 }
 
 hot_switch_default_node() {
-	local target_node_id="$1"
+	local target_node_id="$1" default_spec="" default_tag=""
+	local switch_targets="${HOT_STATE_DIR}/switch_targets.$$"
 	case "${target_node_id}" in ''|*[!0-9]*) return 1 ;; esac
 	hot_ensure_state_dir || return 1
 	rm -f "${HOT_NEED_DNS_RELOAD_FILE}" || return 1
@@ -923,8 +926,24 @@ hot_switch_default_node() {
 		hot_log "目标节点依赖外部 helper，回退重载。"
 		return 1
 	fi
-	hot_ensure_single_target_loaded "${target_node_id}" || return 1
-	if ! hot_replace_default_routes "proxy${target_node_id}"; then
+	default_spec="$(fss_shunt_get_effective_default_spec "${target_node_id}")" || return 1
+	case "${default_spec}" in
+	"${target_node_id}")
+		hot_ensure_single_target_loaded "${target_node_id}" || return 1
+		;;
+	"${target_node_id}":*)
+		# Internal routes use the node itself. The fallback uses its branch dialer.
+		printf '|%s|||||\n' "${target_node_id}" "${default_spec}" > "${switch_targets}" || return 1
+		if ! hot_ensure_targets_loaded "${switch_targets}"; then
+			rm -f "${switch_targets}"
+			return 1
+		fi
+		rm -f "${switch_targets}"
+		;;
+	*) return 1 ;;
+	esac
+	default_tag="$(fss_shunt_target_outbound_tag "${default_spec}")" || return 1
+	if ! hot_replace_default_routes "proxy${target_node_id}" "${default_tag}"; then
 		hot_log "整表切换或配置持久化失败，回退重载。"
 		return 1
 	fi
@@ -935,7 +954,7 @@ hot_switch_default_node() {
 	fi
 	fss_shunt_store_default_node "${target_node_id}" || return 1
 	dbus set ss_basic_shunt_rule_ts="$(date +%s)_$$" || return 1
-	hot_log "默认出站、健康探测与 DNS 中继已切换至 proxy${target_node_id}。"
+	hot_log "兜底出站已切换至 ${default_tag}，健康探测与 DNS 中继使用 proxy${target_node_id}。"
 }
 
 exec 9>>"${HOT_LOCK_FILE}" || exit 1

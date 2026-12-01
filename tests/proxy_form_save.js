@@ -135,6 +135,21 @@ function exercise(schema) {
         saveAndCheck({});
     }
 
+    // An unresolved stored IPv6 dialer only prevents saving while IPv6 is enabled.
+    fields.ss_basic_mode.value = '7';
+    ctx.normalize_shunt_rule = rule => rule;
+    ctx.validate_shunt_branch_dialer = (target, dialer) => ({ok: dialer !== 'UNRESOLVED'});
+    ctx.shuntRulesState = [{enabled: '1', target_node_id: '1', ipv6_mode: 'node',
+        ipv6_node_id: '27', ipv6_dialer_node_id: 'UNRESOLVED'}];
+    submitted = undefined;
+    fields.ss_basic_proxy_ipv6.checked = true;
+    assert.equal(ctx.save(), false);
+    assert.equal(submitted, undefined);
+    fields.ss_basic_proxy_ipv6.checked = false;
+    ctx.save();
+    assert.ok(submitted, 'disabled IPv6 branch must allow saving IPv4 settings');
+    assert.equal(ctx.shuntRulesState[0].ipv6_dialer_node_id, 'UNRESOLVED');
+
     for (const key of Object.keys(globals)) delete store[key];
     ctx.get_dbus_data();
     assert.equal(fields.ss_basic_proxy_ipv6_outbound.value, 'follow');

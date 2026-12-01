@@ -10109,7 +10109,7 @@ reload_proxy_only() {
 # Run under koolss.lock. Configuration generation reads the candidate locally until recovery succeeds.
 failover_switch() {
 	local reason="$1" previous="$2" target="$3"
-	local FSS_FAILOVER_TARGET_NODE=""
+	local FSS_FAILOVER_TARGET_NODE="" default_spec=""
 	local ss_basic_shunt_default_node="${ss_basic_shunt_default_node}"
 	local rollback_ok=1 old_default="" old_identity="" recovery="" hot="/koolshare/scripts/ss_shunt_hot_reload.sh"
 	local dns_flag="/tmp/fancyss_shunt_hot_reload/need_dns_reload"
@@ -10125,6 +10125,15 @@ failover_switch() {
 			echo_date "[failover] 节点 ${target} 不支持当前分流模式，保留主备选择。"
 			return 1
 		}
+		default_spec="$(fss_shunt_get_effective_default_spec "${target}")" || return 1
+		case "${default_spec}" in
+		"${target}":*) fss_chain_resolve_target_hops "${target}" "${default_spec#*:}" >/dev/null || {
+			echo_date "[failover] 备用节点兜底前置校验失败：${FSS_CHAIN_ERROR_REASON}"
+			return 1
+		} ;;
+		"${target}") ;;
+		*) return 1 ;;
+		esac
 		old_default="$(dbus get "${FSS_SHUNT_DEFAULT_NODE_DBUS_KEY}")" || return 1
 		old_identity="$(dbus get "${FSS_SHUNT_DEFAULT_NODE_IDENTITY_DBUS_KEY}")" || return 1
 		ss_basic_shunt_default_node="${target}"

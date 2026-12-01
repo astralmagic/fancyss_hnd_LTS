@@ -1201,7 +1201,7 @@ failover_action 2
             live_conf = root / "live.json"
             calls = root / "calls"
             initial_conf = {
-                "outbounds": [{"tag": tag} for tag in ("direct", "proxy24", "proxy34", "proxy99", "api")],
+                "outbounds": [{"tag": tag} for tag in ("direct", "proxy24", "proxy34", "proxy34_d99", "proxy99", "api")],
                 "inbounds": [{"tag": "socks-in"}, {"tag": "dns_udp_1055"}, {"tag": "tproxy-in"}],
                 "routing": {
                     "rules": [
@@ -1234,6 +1234,10 @@ hot_node_needs_helper() {{ return 1; }}
 hot_ensure_single_target_loaded() {{
     [ "$fault" != dns ] || touch "$HOT_NEED_DNS_RELOAD_FILE"
 }}
+HOT_STATE_DIR='{root}'
+fss_shunt_get_effective_default_spec() {{ if [ "$fault" = branch ]; then echo "$1:99"; else echo "$1"; fi; }}
+fss_shunt_target_outbound_tag() {{ echo "proxy$1" | sed 's/:/_d/'; }}
+hot_ensure_targets_loaded() {{ grep -Fqx '|34:99|||||' "$1" && grep -Fqx '|34|||||' "$1"; }}
 fss_shunt_store_default_node() {{ echo "DEFAULT:$1"; }}
 dbus() {{ :; }}
 run() {{ "$@"; }}
@@ -1303,6 +1307,16 @@ xray() {{
             self.assertEqual(xray_first_match(inbound="api-in"), "api")
             self.assertEqual(switch(node=24).returncode, 0)
             self.assertEqual(calls.read_text().splitlines(), ["proxy34", "proxy24"])
+
+            reset()
+            result = switch("branch")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            branch_rules = json.loads(live_conf.read_text())["routing"]["rules"]
+            tags = {r.get("ruleTag"): r["outboundTag"] for r in branch_rules}
+            self.assertEqual(tags["fss_default"], "proxy34_d99")
+            self.assertEqual(tags["fss_in_socks"], "proxy34")
+            self.assertEqual(tags["fss_in_dns_udp"], "proxy34")
+            self.assertEqual(tags["fss_status_probe"], "proxy34")
 
             for fault, expected_calls in (("disk", []), ("list", []), ("rpc", ["proxy34", "proxy24"]),
                                           ("timeout", ["proxy34", "proxy24"]), ("ignored", ["proxy34", "proxy24"])):
@@ -1382,6 +1396,7 @@ failover_action 1
             ).replace("/tmp/fancyss_shunt_hot_reload/need_dns_reload", str(root / "dns"))
             for scenario, expected, rc in (
                 ("invalid", [], 1),
+                ("broken_dialer", [], 1),
                 ("hot", ["hot", "current:34", "default:34", "backup:24"], 0),
                 ("light", ["hot", "light:34", "current:34", "default:34", "backup:24"], 0),
                 ("full", ["full:34", "current:34", "default:34", "backup:24"], 0),
@@ -1407,6 +1422,8 @@ fss_base_load_current_node_env() {{ [ "$FSS_FAILOVER_TARGET_NODE" = 34 ]; }}
 fss_node_id_exists() {{ :; }}
 fss_require_shunt_lib() {{ :; }}
 fss_shunt_target_is_proxy_node() {{ [ "$scenario" != invalid ]; }}
+fss_shunt_get_effective_default_spec() {{ if [ "$scenario" = broken_dialer ]; then echo "$1:UNRESOLVED"; else echo "$1"; fi; }}
+fss_chain_resolve_target_hops() {{ [ "$2" != UNRESOLVED ]; }}
 firewall_profile_matches() {{ case "$scenario" in hot|light|dns) return 0;; *) return 1;; esac; }}
 sh() {{
     echo hot

@@ -1026,7 +1026,7 @@ fss_shunt_get_effective_default_spec() {
 	local dialer_ov=""
 
 	target="$(fss_shunt_get_effective_default_target "$1")" || return 1
-	if [ -z "${target}" ] || fss_shunt_target_is_special "${target}" || [ -n "${FSS_FAILOVER_TARGET_NODE:-}" ]; then
+	if [ -z "${target}" ] || fss_shunt_target_is_special "${target}"; then
 		printf '%s\n' "${target}"
 		return 0
 	fi
@@ -2351,7 +2351,7 @@ fss_shunt_emit_ipv6_ingress_cidrs() {
 
 fss_shunt_write_hot_reload_state() {
 	local out_file="${1:-${FSS_SHUNT_HOT_STATE_FILE}}"
-	local backend=""
+	local active_file="${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
 	local rule_id=""
 	local target_id=""
 	local domain_file=""
@@ -2367,12 +2367,7 @@ fss_shunt_write_hot_reload_state() {
 	local domain_rule_file=""
 	local ip_rule_files=""
 
-	[ -s "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || {
-		: > "${out_file}"
-		return 0
-	}
-
-	backend="$(fss_shunt_rule_backend)"
+	[ -s "${active_file}" ] || active_file=/dev/null
 	: > "${out_file}" || return 1
 	while IFS='|' read -r rule_id target_id domain_file source_type preset remark
 	do
@@ -2403,11 +2398,11 @@ fss_shunt_write_hot_reload_state() {
 				"${ip_rule_csv}" \
 				"prepend" >> "${out_file}"
 		fi
-	done < "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
+	done < "${active_file}"
 
 	local default_spec=""
 	if type fss_shunt_get_effective_default_spec >/dev/null 2>&1; then
-		default_spec="$(fss_shunt_get_effective_default_spec)"
+		default_spec="$(fss_shunt_get_effective_default_spec)" || return 1
 	else
 		default_spec="$(fss_shunt_get_effective_default_target)"
 	fi

@@ -2954,7 +2954,7 @@ function validate_shunt_branch_dialer(targetNodeId, dialerVal, dialerIdentity) {
 	if (is_shunt_dialer_none(dp)) {
 		return { ok: true, reason: "" };
 	}
-	if (is_shunt_dialer_unresolved(dp) || (!dp && ident)) {
+	if (is_shunt_dialer_unresolved(dp) || (ident && (!dp || get_node_identity(dp) !== ident))) {
 		return { ok: false, reason: "该分流分支指定的前置代理已失效！请重新选择有效的前置代理，或改为【跟随节点设置】/【不使用前置】。" };
 	}
 	if (!dp) {
@@ -7806,7 +7806,7 @@ function save() {
 					alert("分流规则【" + (rObj.remark || rObj.preset || rObj.id) + "】：" + rChk.reason);
 					return false;
 				}
-				if (rObj.ipv6_mode == "node" && rObj.ipv6_node_id) {
+				if (dbus["ss_basic_proxy_ipv6"] == "1" && rObj.ipv6_mode == "node" && rObj.ipv6_node_id) {
 					var r6Chk = validate_shunt_branch_dialer(rObj.ipv6_node_id, rObj.ipv6_dialer_node_id, rObj.ipv6_dialer_node_identity);
 					if (!r6Chk.ok) {
 						alert("分流规则【" + (rObj.remark || rObj.preset || rObj.id) + "】IPv6：" + r6Chk.reason);
