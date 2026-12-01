@@ -815,8 +815,12 @@ var shuntCustomPresetsState = [];
 var shuntPresetMap = {};
 var shuntPresetManifestState = [];
 var shuntFallbackNodeId = "";
+var shuntFallbackDialerId = "";
+var shuntFallbackDialerIdentity = "";
 var SHUNT_DIRECT_TARGET = "DIRECT";
 var SHUNT_REJECT_TARGET = "REJECT";
+var SHUNT_DIALER_NONE = "NONE";
+var SHUNT_DIALER_UNRESOLVED = "UNRESOLVED";
 var SHUNT_MAX_RULES = 16;
 var SHUNT_MAX_TARGETS = 8;
 var SHUNT_MAX_CUSTOM_PRESETS = 24;
@@ -2141,6 +2145,41 @@ function decode_shunt_custom_text(customB64) {
 		return "";
 	}
 }
+function is_shunt_dialer_none(val) {
+	return String(val || "").toUpperCase() == SHUNT_DIALER_NONE;
+}
+function is_shunt_dialer_unresolved(val) {
+	return String(val || "").toUpperCase() == SHUNT_DIALER_UNRESOLVED;
+}
+function normalize_shunt_dialer_fields(rawId, rawIdentity) {
+	var idStr = $.trim(String(rawId || ""));
+	var identStr = $.trim(String(rawIdentity || ""));
+	if (!idStr && !identStr) {
+		return { id: "", identity: "", unresolved: false };
+	}
+	if (is_shunt_dialer_none(idStr)) {
+		return { id: SHUNT_DIALER_NONE, identity: "", unresolved: false };
+	}
+	if (is_shunt_dialer_unresolved(idStr)) {
+		return { id: SHUNT_DIALER_UNRESOLVED, identity: identStr, unresolved: true };
+	}
+	var resolved = resolve_node_id(idStr, true);
+	if (identStr && (!resolved || get_node_identity(resolved) != identStr)) {
+		resolved = resolve_node_id_by_identity(identStr, true);
+	}
+	if (resolved && is_node_id_chain_supported(resolved)) {
+		return {
+			id: String(resolved),
+			identity: get_node_identity(resolved) || identStr,
+			unresolved: false
+		};
+	}
+	return {
+		id: idStr || SHUNT_DIALER_UNRESOLVED,
+		identity: identStr,
+		unresolved: true
+	};
+}
 function normalize_shunt_rule(rule, idx) {
 	var obj = $.extend({}, rule || {});
 	obj.id = String(obj.id || ("rule_" + idx + "_" + new Date().getTime()));
@@ -2156,15 +2195,37 @@ function normalize_shunt_rule(rule, idx) {
 		obj.target_node_id = resolve_node_id(obj.target_node_id || "", true);
 	}
 	obj.target_node_identity = String(obj.target_node_identity || "");
+	obj.dialer_node_id = "";
+	obj.dialer_node_identity = "";
+	if (!is_shunt_direct_target(obj.target_node_id) && !is_shunt_reject_target(obj.target_node_id)) {
+		if (typeof normalize_shunt_dialer_fields == "function") {
+			var dialerNorm = normalize_shunt_dialer_fields(rule ? rule.dialer_node_id : "", rule ? rule.dialer_node_identity : "");
+			obj.dialer_node_id = dialerNorm.id;
+			obj.dialer_node_identity = dialerNorm.identity;
+		} else {
+			obj.dialer_node_id = String((rule && rule.dialer_node_id) || "");
+			obj.dialer_node_identity = String((rule && rule.dialer_node_identity) || "");
+		}
+	}
 	obj.ipv6_mode = ["node", "reject"].indexOf(obj.ipv6_mode) >= 0 ? obj.ipv6_mode : "inherit";
 	obj.ipv6_node_id = "";
 	obj.ipv6_node_identity = "";
+	obj.ipv6_dialer_node_id = "";
+	obj.ipv6_dialer_node_identity = "";
 	if (obj.ipv6_mode == "node") {
 		var storedId = String(rule.ipv6_node_id || "");
 		obj.ipv6_node_identity = String(rule.ipv6_node_identity || "");
 		obj.ipv6_node_id = resolve_node_id(storedId, true);
 		if (obj.ipv6_node_identity && (!obj.ipv6_node_id || get_node_identity(obj.ipv6_node_id) != obj.ipv6_node_identity)) {
 			obj.ipv6_node_id = resolve_node_id_by_identity(obj.ipv6_node_identity, true);
+		}
+		if (typeof normalize_shunt_dialer_fields == "function") {
+			var ipv6DialerNorm = normalize_shunt_dialer_fields(rule ? rule.ipv6_dialer_node_id : "", rule ? rule.ipv6_dialer_node_identity : "");
+			obj.ipv6_dialer_node_id = ipv6DialerNorm.id;
+			obj.ipv6_dialer_node_identity = ipv6DialerNorm.identity;
+		} else {
+			obj.ipv6_dialer_node_id = String((rule && rule.ipv6_dialer_node_id) || "");
+			obj.ipv6_dialer_node_identity = String((rule && rule.ipv6_dialer_node_identity) || "");
 		}
 	}
 	obj.remark = String(obj.remark || "");
@@ -2190,6 +2251,9 @@ function sync_shunt_state_from_dbus() {
 	shuntCustomPresetsState = get_shunt_custom_presets_from_dbus();
 	shuntRulesState = get_shunt_rules_from_dbus();
 	shuntFallbackNodeId = get_saved_shunt_default_node_id();
+	var fallbackDialer = normalize_shunt_dialer_fields(db_ss["ss_basic_shunt_default_dialer_node"] || "", db_ss["ss_basic_shunt_default_dialer_node_identity"] || "");
+	shuntFallbackDialerId = is_shunt_direct_target(shuntFallbackNodeId) ? "" : fallbackDialer.id;
+	shuntFallbackDialerIdentity = is_shunt_direct_target(shuntFallbackNodeId) ? "" : fallbackDialer.identity;
 }
 function is_shunt_direct_target(nodeId) {
 	return String(nodeId || "").toUpperCase() == SHUNT_DIRECT_TARGET;
@@ -2247,13 +2311,13 @@ function collect_node_reference_delete_impact(nodeId) {
 	if (!nodeId) {
 		return impact;
 	}
-	impact.shuntDefault = get_saved_shunt_default_node_id() == nodeId;
+	impact.shuntDefault = get_saved_shunt_default_node_id() == nodeId || String(shuntFallbackDialerId || "") == nodeId;
 	for (var i = 0; i < shuntRulesState.length; i++) {
 		var rule = normalize_shunt_rule(shuntRulesState[i], i + 1);
 		if (String(rule.enabled || "1") == "0") {
 			continue;
 		}
-		if (String(rule.target_node_id || "") == nodeId || rule.ipv6_node_id == nodeId) {
+		if (String(rule.target_node_id || "") == nodeId || rule.ipv6_node_id == nodeId || String(rule.dialer_node_id || "") == nodeId || String(rule.ipv6_dialer_node_id || "") == nodeId) {
 			impact.shuntRuleCount += 1;
 		}
 	}
@@ -2539,6 +2603,7 @@ function set_shunt_editor_action(actionValue, refreshPreview) {
 	$(".shunt-action-btn").removeClass("active");
 	$('.shunt-action-btn[data-action="' + action + '"]').addClass("active");
 	$("#shunt_rule_target_row").toggle(action == "proxy");
+	$("#shunt_rule_dialer_row").toggle(action == "proxy");
 	if (refreshPreview !== false) {
 		refresh_shunt_rule_editor_preview();
 	}
@@ -2580,7 +2645,7 @@ function close_shunt_rule_editor() {
 	}
 	shuntRuleEditorLayerIndex = null;
 }
-function render_shunt_rule_editor_preview(sourceValue, targetId, remarkValue, customText) {
+function render_shunt_rule_editor_preview(sourceValue, targetId, remarkValue, customText, dialerVal) {
 	var meta = get_shunt_editor_preview_meta(sourceValue, remarkValue, customText);
 	var normalizedTargetId = resolve_node_id(targetId, true) || targetId;
 	var targetLabel = normalizedTargetId ? get_shunt_target_node_label(normalizedTargetId) : "尚未选择";
@@ -2595,7 +2660,23 @@ function render_shunt_rule_editor_preview(sourceValue, targetId, remarkValue, cu
 			behaviorNote = "命中后 -> 直接拒绝";
 		} else {
 			targetNote = "PROXY";
-			behaviorNote = "命中后 -> 「" + targetLabel + "」出站";
+			var dp = String(dialerVal || "");
+			if (is_shunt_dialer_none(dp)) {
+				behaviorNote = "命中后 -> 「" + targetLabel + "」直连出站（不使用前置代理）";
+			} else if (is_shunt_dialer_unresolved(dp)) {
+				behaviorNote = "命中后 -> ⚠️ 前置代理已失效（请重新选择前置代理）";
+			} else if (dp) {
+				behaviorNote = "命中后 -> 前置「" + get_shunt_target_node_label(dp) + "」 -> 落地「" + targetLabel + "」出站";
+			} else {
+				var nodeMeta = (typeof get_node_dialer_raw_meta == "function") ? get_node_dialer_raw_meta(normalizedTargetId) : { dialer: "", unresolved: false };
+				if (nodeMeta.unresolved) {
+					behaviorNote = "命中后 -> ⚠️ 节点默认前置代理已失效（建议在本规则单独指定前置或修复节点）";
+				} else if (nodeMeta.dialer) {
+					behaviorNote = "命中后 -> 跟随节点前置「" + get_shunt_target_node_label(nodeMeta.dialer) + "」 -> 落地「" + targetLabel + "」出站";
+				} else {
+					behaviorNote = "命中后 -> 「" + targetLabel + "」出站";
+				}
+			}
 		}
 	}
 	var html = "";
@@ -2635,9 +2716,10 @@ function refresh_shunt_rule_editor_preview() {
 	}
 	var sourceValue = $("#shunt_rule_source").val() || "";
 	var targetId = get_shunt_editor_effective_target_value();
+	var dialerVal = ($("#shunt_rule_dialer").length ? ($("#shunt_rule_dialer").val() || "") : "");
 	var remarkValue = $("#shunt_rule_remark").val() || "";
 	var customText = $("#shunt_rule_custom").val() || "";
-	$("#shunt_rule_preview").html(render_shunt_rule_editor_preview(sourceValue, targetId, remarkValue, customText));
+	$("#shunt_rule_preview").html(render_shunt_rule_editor_preview(sourceValue, targetId, remarkValue, customText, dialerVal));
 }
 function build_shunt_custom_preset_from_form(existingId) {
 	var name = $.trim($("#shunt_custom_name").val() || "");
@@ -2862,13 +2944,196 @@ function check_shunt_rule_limits(rules) {
 	}
 	return true;
 }
+function validate_shunt_branch_dialer(targetNodeId, dialerVal, dialerIdentity) {
+	var targetId = String(targetNodeId || "");
+	var dp = String(dialerVal || "");
+	var ident = String(dialerIdentity || "");
+	if (!targetId || is_shunt_direct_target(targetId) || is_shunt_reject_target(targetId)) {
+		return { ok: true, reason: "" };
+	}
+	if (is_shunt_dialer_none(dp)) {
+		return { ok: true, reason: "" };
+	}
+	if (is_shunt_dialer_unresolved(dp) || (ident && (!dp || get_node_identity(dp) !== ident))) {
+		return { ok: false, reason: "该分流分支指定的前置代理已失效！请重新选择有效的前置代理，或改为【跟随节点设置】/【不使用前置】。" };
+	}
+	if (!dp) {
+		return { ok: true, reason: "" };
+	}
+	var targetConf = (typeof confs != "undefined" && confs[targetId]) ? confs[targetId] : null;
+	if (!targetConf) {
+		return { ok: false, reason: "分流目标节点 #" + targetId + " 不存在。" };
+	}
+	return validate_chain_dialer_selection(targetId, dp, targetConf["type"], targetConf["ss_obfs"]);
+}
+function get_shunt_dialer_inherit_hint(targetNodeId) {
+	var id = String(targetNodeId || "");
+	if (!id || is_shunt_direct_target(id) || is_shunt_reject_target(id)) {
+		return "默认";
+	}
+	var meta = (typeof get_node_dialer_raw_meta == "function") ? get_node_dialer_raw_meta(id) : { dialer: "", unresolved: false };
+	if (meta.unresolved) {
+		return "⚠️节点默认前置已失效";
+	}
+	if (meta.dialer) {
+		var dialerName = (typeof confs != "undefined" && confs[meta.dialer] && confs[meta.dialer]["name"]) ? String(confs[meta.dialer]["name"]) : ("#" + meta.dialer);
+		return "节点当前：" + dialerName;
+	}
+	return "节点当前：无前置";
+}
+function render_shunt_dialer_select_options(targetNodeId, selectedDialerId, selectedDialerIdentity) {
+	var targetId = String(targetNodeId || "");
+	var norm = normalize_shunt_dialer_fields(selectedDialerId, selectedDialerIdentity);
+	var selectedValue = norm.unresolved ? SHUNT_DIALER_UNRESOLVED : norm.id;
+	var nodes = get_shunt_supported_target_nodes();
+	var inheritHint = get_shunt_dialer_inherit_hint(targetId);
+	var html = "";
+	html += '<option value=""' + (selectedValue === "" ? ' selected' : '') + '>跟随节点设置（' + htmlEscape(inheritHint) + '）</option>';
+	html += '<option value="' + SHUNT_DIALER_NONE + '"' + (is_shunt_dialer_none(selectedValue) ? ' selected' : '') + '>不使用前置（直连出站）</option>';
+	var found = (selectedValue === "" || is_shunt_dialer_none(selectedValue));
+	for (var i = 0; i < nodes.length; i++) {
+		var itemId = String(nodes[i].id);
+		if (targetId && itemId == targetId) {
+			continue;
+		}
+		if (!is_node_id_chain_supported(itemId)) {
+			continue;
+		}
+		if (itemId == selectedValue) {
+			found = true;
+		}
+		html += '<option value="' + itemId + '"' + (itemId == selectedValue ? ' selected' : '') + '>' + htmlEscape(nodes[i].label) + '</option>';
+	}
+	if (norm.unresolved || (!found && selectedValue !== "")) {
+		html = '<option value="' + SHUNT_DIALER_UNRESOLVED + '" selected>⚠️ 原前置代理已失效（请重选）</option>' + html;
+	}
+	return html;
+}
+function render_shunt_dialer_select(targetNodeId, selectedDialerId, selectedDialerIdentity, elementId, extraAttr) {
+	var opts = render_shunt_dialer_select_options(targetNodeId, selectedDialerId, selectedDialerIdentity);
+	if (elementId) {
+		return '<select id="' + elementId + '" style="width:100%;max-width:100%;box-sizing:border-box;margin:0;" class="input_option"' + (extraAttr ? (' ' + extraAttr) : '') + '>' + opts + '</select>';
+	}
+	return opts;
+}
+function refresh_shunt_dialer_select_for_target(selectId, targetNodeId) {
+	var $sel = $("#" + selectId);
+	if (!$sel.length) {
+		return;
+	}
+	var currentVal = String($sel.val() || "");
+	if (currentVal && String(targetNodeId || "") == currentVal) {
+		currentVal = "";
+	}
+	$sel.html(render_shunt_dialer_select_options(targetNodeId, currentVal, ""));
+}
+function get_shunt_branch_dialer_display(targetNodeId, dialerId, dialerIdentity) {
+	var targetId = String(targetNodeId || "");
+	if (!targetId || is_shunt_direct_target(targetId) || is_shunt_reject_target(targetId)) {
+		return { hasInfo: false, broken: false, label: "", text: "", warning: "" };
+	}
+	var norm = normalize_shunt_dialer_fields(dialerId, dialerIdentity);
+	if (norm.unresolved) {
+		return {
+			hasInfo: true,
+			broken: true,
+			label: "前置代理",
+			text: "⚠️已失效",
+			warning: "当前分支指定的前置代理已失效或不可用，请重新选择。"
+		};
+	}
+	if (is_shunt_dialer_none(norm.id)) {
+		return {
+			hasInfo: true,
+			broken: false,
+			label: "前置代理",
+			text: "不使用（直连）",
+			warning: ""
+		};
+	}
+	if (norm.id) {
+		var chk = validate_shunt_branch_dialer(targetId, norm.id, norm.identity);
+		if (!chk.ok) {
+			return {
+				hasInfo: true,
+				broken: true,
+				label: "前置代理",
+				text: "⚠️链路异常",
+				warning: chk.reason
+			};
+		}
+		var dialerName = (typeof confs != "undefined" && confs[norm.id] && confs[norm.id]["name"]) ? String(confs[norm.id]["name"]) : ("#" + norm.id);
+		return {
+			hasInfo: true,
+			broken: false,
+			label: "前置代理",
+			text: dialerName,
+			warning: ""
+		};
+	}
+	var nodeMeta = (typeof get_node_dialer_raw_meta == "function") ? get_node_dialer_raw_meta(targetId) : { dialer: "", unresolved: false };
+	if (nodeMeta.unresolved) {
+		return {
+			hasInfo: true,
+			broken: true,
+			label: "节点前置",
+			text: "⚠️已失效",
+			warning: "该出站节点默认绑定的前置代理已失效，请修复节点或为本规则单独指定前置。"
+		};
+	}
+	if (nodeMeta.dialer) {
+		var nName = (typeof confs != "undefined" && confs[nodeMeta.dialer] && confs[nodeMeta.dialer]["name"]) ? String(confs[nodeMeta.dialer]["name"]) : ("#" + nodeMeta.dialer);
+		return {
+			hasInfo: true,
+			broken: false,
+			label: "节点前置",
+			text: nName,
+			warning: ""
+		};
+	}
+	return { hasInfo: false, broken: false, label: "", text: "", warning: "" };
+}
 function update_shunt_default_target(nodeId) {
 	if (is_shunt_direct_target(nodeId)) {
 		shuntFallbackNodeId = SHUNT_DIRECT_TARGET;
+		shuntFallbackDialerId = "";
+		shuntFallbackDialerIdentity = "";
 	} else {
 		shuntFallbackNodeId = sync_shunt_current_node_selection(nodeId || "");
+		if (shuntFallbackDialerId && String(shuntFallbackDialerId) == String(shuntFallbackNodeId)) {
+			shuntFallbackDialerId = "";
+			shuntFallbackDialerIdentity = "";
+		}
 	}
 	refresh_shunt_ui();
+}
+function update_shunt_default_dialer(dialerVal) {
+	var fallbackId = get_shunt_default_node_id();
+	var val = String(dialerVal || "");
+	if (is_shunt_direct_target(fallbackId)) {
+		shuntFallbackDialerId = "";
+		shuntFallbackDialerIdentity = "";
+		refresh_shunt_ui();
+		return;
+	}
+	if (is_shunt_dialer_none(val)) {
+		shuntFallbackDialerId = SHUNT_DIALER_NONE;
+		shuntFallbackDialerIdentity = "";
+	} else if (!val) {
+		shuntFallbackDialerId = "";
+		shuntFallbackDialerIdentity = "";
+	} else {
+		var chk = validate_shunt_branch_dialer(fallbackId, val, "");
+		if (!chk.ok) {
+			alert(chk.reason);
+			refresh_shunt_ui();
+			return;
+		}
+		shuntFallbackDialerId = String(val);
+		shuntFallbackDialerIdentity = get_node_identity(val) || "";
+	}
+	refresh_shunt_ui();
+	show_shunt_rule_restart_notice();
 }
 function render_shunt_target_select(selectedId, includeEmpty, elementId, extraAttr, options) {
 	options = options || {};
@@ -3213,24 +3478,36 @@ function start_shunt_uptime_tick() {
 		}
 	}, 1000);
 }
-function get_shunt_stats_tag(nodeId) {
-	return is_shunt_direct_target(nodeId) ? "direct" : ("proxy" + String(nodeId || ""));
+function get_shunt_stats_tag(nodeId, dialerVal) {
+	if (is_shunt_direct_target(nodeId)) {
+		return "direct";
+	}
+	var base = "proxy" + String(nodeId || "");
+	var dp = String(dialerVal || "");
+	if (!dp || is_shunt_dialer_unresolved(dp)) {
+		return base;
+	}
+	if (is_shunt_dialer_none(dp)) {
+		return base + "_d0";
+	}
+	return base + "_d" + dp;
 }
-function get_shunt_usage_stats(nodeId) {
-	var tag = get_shunt_stats_tag(nodeId);
+function get_shunt_usage_stats(nodeId, dialerVal) {
+	var tag = get_shunt_stats_tag(nodeId, dialerVal);
 	return shuntStatsCache[tag] || null;
 }
-function render_shunt_usage_chip(nodeId, chipId) {
-	var stats = get_shunt_usage_stats(nodeId);
+function render_shunt_usage_chip(nodeId, chipId, dialerVal) {
+	var stats = get_shunt_usage_stats(nodeId, dialerVal);
+	var statsTag = get_shunt_stats_tag(nodeId, dialerVal);
 	var totalText = stats ? format_shunt_bytes(stats.total || 0) : "0 B";
-	return '<span id="' + chipId + '" class="shunt-chip muted shunt-usage-chip" data-node-id="' + htmlEscape(String(nodeId || "")) + '"><span class="shunt-chip-label">已用流量</span><span class="shunt-chip-value">' + htmlEscape(totalText) + '</span></span>';
+	return '<span id="' + chipId + '" class="shunt-chip muted shunt-usage-chip" data-node-id="' + htmlEscape(String(nodeId || "")) + '" data-stats-tag="' + htmlEscape(statsTag) + '"><span class="shunt-chip-label">已用流量</span><span class="shunt-chip-value">' + htmlEscape(totalText) + '</span></span>';
 }
 function update_shunt_usage_chip($chip) {
 	if (!$chip || !$chip.length) {
 		return;
 	}
-	var nodeId = String($chip.attr("data-node-id") || "");
-	var stats = get_shunt_usage_stats(nodeId);
+	var statsTag = String($chip.attr("data-stats-tag") || "");
+	var stats = statsTag ? (shuntStatsCache[statsTag] || null) : get_shunt_usage_stats(String($chip.attr("data-node-id") || ""));
 	var totalText = format_shunt_bytes(stats ? (stats.total || 0) : 0);
 	$chip.find(".shunt-chip-value").text(totalText);
 }
@@ -3569,6 +3846,13 @@ function show_shunt_add_help() {
 function render_shunt_rule_card(rule, idx) {
 	var isSpecialTarget = is_shunt_direct_target(rule.target_node_id) || is_shunt_reject_target(rule.target_node_id);
 	var targetSupported = isSpecialTarget || (!!confs[rule.target_node_id] && is_shunt_supported_node(rule.target_node_id));
+	var dialerDisplay = (typeof get_shunt_branch_dialer_display == "function")
+		? get_shunt_branch_dialer_display(rule.target_node_id, rule.dialer_node_id, rule.dialer_node_identity)
+		: { hasInfo: false, broken: false, label: "", text: "", warning: "" };
+	var ipv6DialerDisplay = (rule.ipv6_mode == "node" && rule.ipv6_node_id && typeof get_shunt_branch_dialer_display == "function")
+		? get_shunt_branch_dialer_display(rule.ipv6_node_id, rule.ipv6_dialer_node_id, rule.ipv6_dialer_node_identity)
+		: { hasInfo: false, broken: false, label: "", text: "", warning: "" };
+	var cardUnavailable = !targetSupported || dialerDisplay.broken || ipv6DialerDisplay.broken;
 	var canDrag = shuntRulesState.length > 1;
 	var cardId = "shunt_rule_card_" + rule.id;
 	var meta = get_shunt_rule_meta(rule);
@@ -3578,7 +3862,7 @@ function render_shunt_rule_card(rule, idx) {
 	var ruleCountText = meta.count ? (meta.count + " 条") : (isCustom ? "0 条" : "未统计");
 	var actionBadgeClass = is_shunt_direct_target(rule.target_node_id) ? "direct" : (is_shunt_reject_target(rule.target_node_id) ? "reject" : "proxy");
 	var actionBadgeText = is_shunt_direct_target(rule.target_node_id) ? "直连放行" : (is_shunt_reject_target(rule.target_node_id) ? "直接屏蔽" : "节点出站");
-	var html = '<div id="' + cardId + '" class="shunt-rule-card' + (targetSupported ? "" : " is-unavailable") + (canDrag ? " is-draggable" : "") + '" onclick="handle_shunt_rule_card_click(\'' + rule.id + '\', event)"';
+	var html = '<div id="' + cardId + '" class="shunt-rule-card' + (cardUnavailable ? " is-unavailable" : "") + (canDrag ? " is-draggable" : "") + '" onclick="handle_shunt_rule_card_click(\'' + rule.id + '\', event)"';
 	if (canDrag) {
 		html += ' draggable="true" ondragstart="start_shunt_rule_drag(\'' + rule.id + '\', event)" ondragover="allow_shunt_rule_drop(\'' + rule.id + '\', event)" ondrop="drop_shunt_rule(\'' + rule.id + '\', event)" ondragend="end_shunt_rule_drag()"';
 	}
@@ -3604,6 +3888,8 @@ function render_shunt_rule_card(rule, idx) {
 	html += '<div class="shunt-panel-badges"><span class="shunt-rule-kind-badge ' + actionBadgeClass + '">' + actionBadgeText + '</span>';
 	if (!targetSupported) {
 		html += '<span class="shunt-rule-kind-badge warning">节点不可用</span>';
+	} else if (dialerDisplay.broken || ipv6DialerDisplay.broken) {
+		html += '<span class="shunt-rule-kind-badge warning">前置异常</span>';
 	}
 	html += '</div>';
 	html += '</div>';
@@ -3613,10 +3899,17 @@ function render_shunt_rule_card(rule, idx) {
 		html += render_shunt_latency_chip(rule.target_node_id, "shunt_latency_rule_" + rule.id);
 	}
 	if (!isSpecialTarget) {
-		html += render_shunt_usage_chip(rule.target_node_id, "shunt_usage_rule_" + rule.id);
+		html += render_shunt_usage_chip(rule.target_node_id, "shunt_usage_rule_" + rule.id, rule.dialer_node_id);
+	}
+	if (dialerDisplay.hasInfo) {
+		html += render_shunt_metric_chip(dialerDisplay.label, dialerDisplay.text, dialerDisplay.broken ? "warning" : "muted");
 	}
 	if (rule.ipv6_mode == "node") {
-		html += render_shunt_metric_chip("IPv6", (rule.ipv6_node_id && is_shunt_supported_node(rule.ipv6_node_id)) ? get_shunt_target_node_label(rule.ipv6_node_id) : "节点不可用，拦截");
+		var ipv6Text = (rule.ipv6_node_id && is_shunt_supported_node(rule.ipv6_node_id)) ? get_shunt_target_node_label(rule.ipv6_node_id) : "节点不可用，拦截";
+		if (ipv6DialerDisplay.hasInfo) {
+			ipv6Text += "（" + ipv6DialerDisplay.label + "：" + ipv6DialerDisplay.text + "）";
+		}
+		html += render_shunt_metric_chip("IPv6", ipv6Text, ipv6DialerDisplay.broken ? "warning" : "muted");
 	} else if (rule.ipv6_mode == "reject") {
 		html += render_shunt_metric_chip("IPv6", "拒绝");
 	}
@@ -3627,6 +3920,10 @@ function render_shunt_rule_card(rule, idx) {
 		html += '<div class="shunt-inline-warning">命中该规则后，流量会直接放行，不再经过代理节点。</div>';
 	} else if (!targetSupported) {
 		html += '<div class="shunt-inline-warning">当前目标节点不可用，请点击卡片重新选择。</div>';
+	} else if (dialerDisplay.broken) {
+		html += '<div class="shunt-inline-warning">' + htmlEscape(dialerDisplay.warning) + '</div>';
+	} else if (ipv6DialerDisplay.broken) {
+		html += '<div class="shunt-inline-warning">IPv6 ' + htmlEscape(ipv6DialerDisplay.warning) + '</div>';
 	}
 	html += '</div>';
 	html += '</div>';
@@ -3657,14 +3954,26 @@ function render_shunt_fallback_card(fallbackId) {
 	html += '<div class="shunt-panel-heading"><span class="shunt-panel-caption">兜底出站</span>' + render_shunt_hint_trigger(hintText) + '</div>';
 	html += '</div>';
 	html += '<div class="shunt-fallback-target">' + render_shunt_target_select(fallbackId, false, "shunt_default_target", 'onchange="update_shunt_default_target(this.value)"', {allowDirect: shuntRulesState.length >= 1}) + '</div>';
+	var fallbackDialerDisplay = (typeof get_shunt_branch_dialer_display == "function")
+		? get_shunt_branch_dialer_display(fallbackId, shuntFallbackDialerId, shuntFallbackDialerIdentity)
+		: { hasInfo: false, broken: false, label: "", text: "", warning: "" };
+	if (!is_shunt_direct_target(fallbackId) && typeof render_shunt_dialer_select == "function") {
+		html += '<div class="shunt-fallback-target" style="margin-top:8px;display:flex;align-items:center;gap:8px;"><span class="shunt-panel-caption" style="white-space:nowrap;">前置代理</span><div style="flex:1;min-width:0;">' + render_shunt_dialer_select(fallbackId, shuntFallbackDialerId, shuntFallbackDialerIdentity, "shunt_default_dialer", 'onchange="update_shunt_default_dialer(this.value)"') + '</div></div>';
+	}
 	html += '<div class="shunt-chip-list">';
 	if (!is_shunt_direct_target(fallbackId)) {
 		html += render_shunt_latency_chip(fallbackId, "shunt_latency_fallback");
 	}
 	if (!is_shunt_direct_target(fallbackId)) {
-		html += render_shunt_usage_chip(fallbackId, "shunt_usage_fallback");
+		html += render_shunt_usage_chip(fallbackId, "shunt_usage_fallback", shuntFallbackDialerId);
+	}
+	if (fallbackDialerDisplay.hasInfo) {
+		html += render_shunt_metric_chip(fallbackDialerDisplay.label, fallbackDialerDisplay.text, fallbackDialerDisplay.broken ? "warning" : "muted");
 	}
 	html += '</div>';
+	if (fallbackDialerDisplay.broken) {
+		html += '<div class="shunt-inline-warning">' + htmlEscape(fallbackDialerDisplay.warning) + '</div>';
+	}
 	html += '</div>';
 	html += '</div>';
 	html += '</div>';
@@ -3889,9 +4198,13 @@ function save_shunt_rule_editor_state(editing, originalRulesState, layerIndex) {
 	if (selectedAction == "direct") {
 		nextRule.target_node_id = SHUNT_DIRECT_TARGET;
 		nextRule.target_node_identity = "";
+		nextRule.dialer_node_id = "";
+		nextRule.dialer_node_identity = "";
 	} else if (selectedAction == "reject") {
 		nextRule.target_node_id = SHUNT_REJECT_TARGET;
 		nextRule.target_node_identity = "";
+		nextRule.dialer_node_id = "";
+		nextRule.dialer_node_identity = "";
 	} else {
 		nextRule.target_node_id = resolve_node_id($("#shunt_rule_target").val() || "", true);
 		if (!nextRule.target_node_id || !is_shunt_supported_node(nextRule.target_node_id)) {
@@ -3899,10 +4212,30 @@ function save_shunt_rule_editor_state(editing, originalRulesState, layerIndex) {
 			return false;
 		}
 		nextRule.target_node_identity = get_node_identity(nextRule.target_node_id);
+		var rawDialerVal = String($("#shunt_rule_dialer").val() || "");
+		if (rawDialerVal.toUpperCase() == "NONE") {
+			nextRule.dialer_node_id = "NONE";
+			nextRule.dialer_node_identity = "";
+		} else if (!rawDialerVal) {
+			nextRule.dialer_node_id = "";
+			nextRule.dialer_node_identity = "";
+		} else {
+			if (typeof validate_shunt_branch_dialer == "function") {
+				var branchChk = validate_shunt_branch_dialer(nextRule.target_node_id, rawDialerVal, "");
+				if (!branchChk.ok) {
+					alert(branchChk.reason);
+					return false;
+				}
+			}
+			nextRule.dialer_node_id = resolve_node_id(rawDialerVal, true);
+			nextRule.dialer_node_identity = get_node_identity(nextRule.dialer_node_id) || "";
+		}
 	}
 	nextRule.ipv6_mode = $("#shunt_rule_ipv6_mode").val() || "inherit";
 	nextRule.ipv6_node_id = "";
 	nextRule.ipv6_node_identity = "";
+	nextRule.ipv6_dialer_node_id = "";
+	nextRule.ipv6_dialer_node_identity = "";
 	if (nextRule.ipv6_mode == "node") {
 		nextRule.ipv6_node_id = resolve_node_id($("#shunt_rule_ipv6_node").val() || "", true);
 		if (!nextRule.ipv6_node_id || !is_shunt_supported_node(nextRule.ipv6_node_id)) {
@@ -3910,6 +4243,21 @@ function save_shunt_rule_editor_state(editing, originalRulesState, layerIndex) {
 			return false;
 		}
 		nextRule.ipv6_node_identity = get_node_identity(nextRule.ipv6_node_id);
+		var rawIpv6DialerVal = String($("#shunt_rule_ipv6_dialer").val() || "");
+		if (rawIpv6DialerVal.toUpperCase() == "NONE") {
+			nextRule.ipv6_dialer_node_id = "NONE";
+			nextRule.ipv6_dialer_node_identity = "";
+		} else if (rawIpv6DialerVal) {
+			if (typeof validate_shunt_branch_dialer == "function") {
+				var ipv6BranchChk = validate_shunt_branch_dialer(nextRule.ipv6_node_id, rawIpv6DialerVal, "");
+				if (!ipv6BranchChk.ok) {
+					alert("IPv6 " + ipv6BranchChk.reason);
+					return false;
+				}
+			}
+			nextRule.ipv6_dialer_node_id = resolve_node_id(rawIpv6DialerVal, true);
+			nextRule.ipv6_dialer_node_identity = get_node_identity(nextRule.ipv6_dialer_node_id) || "";
+		}
 	}
 	if (!shuntPresetMap[selectedSource]) {
 		alert("请选择一个规则合集。");
@@ -4008,6 +4356,15 @@ function open_shunt_rule_editor(ruleId, overrides) {
 	html += '<div class="shunt-editor-hint">规则按顺序匹配，命中后立即走对应节点出站。</div>';
 	html += '</div>';
 	html += '</div>';
+	html += '<div id="shunt_rule_dialer_row" class="shunt-editor-row"' + (actionValue == "proxy" ? '' : ' style="display:none;"') + '>';
+	html += '<div class="shunt-editor-label">前置代理</div>';
+	html += '<div class="shunt-editor-control">';
+	html += (typeof render_shunt_dialer_select == "function")
+		? render_shunt_dialer_select(editing.target_node_id, editing.dialer_node_id, editing.dialer_node_identity, "shunt_rule_dialer")
+		: '<select id="shunt_rule_dialer" class="input_option"><option value="">跟随节点设置</option></select>';
+	html += '<div class="shunt-editor-hint">可为当前分流分支单独指定前置代理（覆盖出站节点自身的前置设置）；选择“跟随节点设置”则沿用节点本身配置。</div>';
+	html += '</div>';
+	html += '</div>';
 	html += '<div class="shunt-editor-row"><div class="shunt-editor-label">IPv6 出站</div><div class="shunt-editor-control">';
 	html += '<select id="shunt_rule_ipv6_mode" class="input_option">';
 	html += '<option value="inherit"' + (editing.ipv6_mode == "inherit" ? " selected" : "") + '>继承全局</option>';
@@ -4018,9 +4375,15 @@ function open_shunt_rule_editor(ruleId, overrides) {
 	html += '<div class="shunt-editor-label">IPv6 节点</div><div class="shunt-editor-control">';
 	html += render_shunt_target_select(editing.ipv6_node_id, true, "shunt_rule_ipv6_node");
 	html += '</div></div>';
+	html += '<div id="shunt_rule_ipv6_dialer_row" class="shunt-editor-row"' + (editing.ipv6_mode == "node" ? "" : ' style="display:none;"') + '>';
+	html += '<div class="shunt-editor-label">IPv6 前置</div><div class="shunt-editor-control">';
+	html += (typeof render_shunt_dialer_select == "function")
+		? render_shunt_dialer_select(editing.ipv6_node_id, editing.ipv6_dialer_node_id, editing.ipv6_dialer_node_identity, "shunt_rule_ipv6_dialer")
+		: '<select id="shunt_rule_ipv6_dialer" class="input_option"><option value="">跟随节点设置</option></select>';
+	html += '</div></div>';
 	html += '<div class="shunt-editor-actions-tip">保存后会先更新当前页面中的规则草稿；点击页面底部“提交”并重启插件后，新的节点分流规则才会真正生效。</div>';
 	html += '</div>';
-	html += '<div class="shunt-editor-side"><div id="shunt_rule_preview" class="shunt-editor-preview">' + render_shunt_rule_editor_preview(sourceValue, editing.target_node_id, "", "") + '</div></div>';
+	html += '<div class="shunt-editor-side"><div id="shunt_rule_preview" class="shunt-editor-preview">' + render_shunt_rule_editor_preview(sourceValue, editing.target_node_id, "", "", editing.dialer_node_id) + '</div></div>';
 	html += '</div>';
 	html += '</div>';
 	close_shunt_rule_editor();
@@ -4037,9 +4400,21 @@ function open_shunt_rule_editor(ruleId, overrides) {
 			shuntRuleEditorLayerIndex = index;
 			position_shunt_rule_editor_layer(index);
 			toggle_shunt_editor_source_fields(sourceValue);
-			$("#shunt_rule_source,#shunt_rule_target").off(".shuntEditor").on("change.shuntEditor", refresh_shunt_rule_editor_preview);
+			$("#shunt_rule_source,#shunt_rule_dialer").off(".shuntEditor").on("change.shuntEditor", refresh_shunt_rule_editor_preview);
+			$("#shunt_rule_target").off(".shuntEditor").on("change.shuntEditor", function() {
+				if (typeof refresh_shunt_dialer_select_for_target == "function") {
+					refresh_shunt_dialer_select_for_target("shunt_rule_dialer", this.value);
+				}
+				refresh_shunt_rule_editor_preview();
+			});
+			$("#shunt_rule_ipv6_node").off(".shuntEditor").on("change.shuntEditor", function() {
+				if (typeof refresh_shunt_dialer_select_for_target == "function") {
+					refresh_shunt_dialer_select_for_target("shunt_rule_ipv6_dialer", this.value);
+				}
+			});
 			$("#shunt_rule_ipv6_mode").off(".shuntEditor").on("change.shuntEditor", function() {
-				$("#shunt_rule_ipv6_node_row").toggle(this.value == "node");
+				var isNode = (this.value == "node");
+				$("#shunt_rule_ipv6_node_row,#shunt_rule_ipv6_dialer_row").toggle(isNode);
 				position_shunt_rule_editor_layer(index);
 			});
 			set_shunt_editor_action(actionValue, false);
@@ -7419,12 +7794,48 @@ function save() {
 	}
 	dbus["ss_basic_shunt_default_node"] = "";
 	dbus["ss_basic_shunt_default_node_identity"] = "";
+	dbus["ss_basic_shunt_default_dialer_node"] = "";
+	dbus["ss_basic_shunt_default_dialer_node_identity"] = "";
 	if (E("ss_basic_mode") && E("ss_basic_mode").value == "7") {
+		if (typeof validate_shunt_branch_dialer == "function" && typeof normalize_shunt_rule == "function") {
+			for (var rIdx = 0; rIdx < shuntRulesState.length; rIdx++) {
+				var rObj = normalize_shunt_rule(shuntRulesState[rIdx], rIdx + 1);
+				if (String(rObj.enabled || "1") == "0") continue;
+				var rChk = validate_shunt_branch_dialer(rObj.target_node_id, rObj.dialer_node_id, rObj.dialer_node_identity);
+				if (!rChk.ok) {
+					alert("分流规则【" + (rObj.remark || rObj.preset || rObj.id) + "】：" + rChk.reason);
+					return false;
+				}
+				if (dbus["ss_basic_proxy_ipv6"] == "1" && rObj.ipv6_mode == "node" && rObj.ipv6_node_id) {
+					var r6Chk = validate_shunt_branch_dialer(rObj.ipv6_node_id, rObj.ipv6_dialer_node_id, rObj.ipv6_dialer_node_identity);
+					if (!r6Chk.ok) {
+						alert("分流规则【" + (rObj.remark || rObj.preset || rObj.id) + "】IPv6：" + r6Chk.reason);
+						return false;
+					}
+				}
+			}
+		}
 		if (is_shunt_direct_target(shuntDefaultNodeId)) {
 			dbus["ss_basic_shunt_default_node"] = SHUNT_DIRECT_TARGET;
 		} else if (shuntDefaultNodeId) {
+			var fbDialerId = (typeof shuntFallbackDialerId != "undefined") ? String(shuntFallbackDialerId || "") : "";
+			var fbDialerIdentity = (typeof shuntFallbackDialerIdentity != "undefined") ? String(shuntFallbackDialerIdentity || "") : "";
+			if (typeof validate_shunt_branch_dialer == "function") {
+				var defDialerChk = validate_shunt_branch_dialer(shuntDefaultNodeId, fbDialerId, fbDialerIdentity);
+				if (!defDialerChk.ok) {
+					alert("分流兜底出站：" + defDialerChk.reason);
+					return false;
+				}
+			}
 			dbus["ss_basic_shunt_default_node"] = shuntDefaultNodeId;
 			dbus["ss_basic_shunt_default_node_identity"] = get_node_identity(shuntDefaultNodeId);
+			if (typeof is_shunt_dialer_none == "function" && is_shunt_dialer_none(fbDialerId)) {
+				dbus["ss_basic_shunt_default_dialer_node"] = SHUNT_DIALER_NONE;
+				dbus["ss_basic_shunt_default_dialer_node_identity"] = "";
+			} else if (fbDialerId) {
+				dbus["ss_basic_shunt_default_dialer_node"] = fbDialerId;
+				dbus["ss_basic_shunt_default_dialer_node_identity"] = get_node_identity(fbDialerId) || fbDialerIdentity || "";
+			}
 		}
 	}
 	dbus["ss_basic_shunt_rules"] = base64_encode_utf8(JSON.stringify(shuntRulesState));
@@ -7913,6 +8324,8 @@ function should_touch_shunt_rule_ts(nextFields){
 		"ss_basic_shunt_custom_presets",
 		"ss_basic_shunt_default_node",
 		"ss_basic_shunt_default_node_identity",
+		"ss_basic_shunt_default_dialer_node",
+		"ss_basic_shunt_default_dialer_node_identity",
 		"ss_basic_shunt_ingress_mode"
 	];
 	for (var i = 0; i < watched.length; i++) {
@@ -8046,6 +8459,8 @@ function resolve_config_submit_action(post_dbus){
 		"ss_basic_shunt_rules": 1,
 		"ss_basic_shunt_default_node": 1,
 		"ss_basic_shunt_default_node_identity": 1,
+		"ss_basic_shunt_default_dialer_node": 1,
+		"ss_basic_shunt_default_dialer_node_identity": 1,
 		"ss_basic_shunt_custom_presets": 1
 	};
 	var webrtcIptablesKeys = {

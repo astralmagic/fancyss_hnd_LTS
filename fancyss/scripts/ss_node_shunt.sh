@@ -11,6 +11,8 @@ FSS_SHUNT_RULES_DBUS_KEY="ss_basic_shunt_rules"
 FSS_SHUNT_CUSTOM_PRESETS_DBUS_KEY="ss_basic_shunt_custom_presets"
 FSS_SHUNT_DEFAULT_NODE_DBUS_KEY="ss_basic_shunt_default_node"
 FSS_SHUNT_DEFAULT_NODE_IDENTITY_DBUS_KEY="ss_basic_shunt_default_node_identity"
+FSS_SHUNT_DEFAULT_DIALER_NODE_DBUS_KEY="ss_basic_shunt_default_dialer_node"
+FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY="ss_basic_shunt_default_dialer_node_identity"
 FSS_SHUNT_RULE_TS_DBUS_KEY="ss_basic_shunt_rule_ts"
 FSS_SHUNT_INGRESS_MODE_DBUS_KEY="ss_basic_shunt_ingress_mode"
 FSS_SHUNT_RULE_BACKEND_DBUS_KEY="ss_basic_shunt_rule_backend"
@@ -545,21 +547,56 @@ fss_shunt_sync_identity_shadows() {
 		local target_id=""
 		local target_identity=""
 		local resolved_identity=""
+		local dialer_id=""
+		local dialer_identity=""
+		local resolved_dialer_identity=""
+		local ipv6_dialer_id=""
+		local ipv6_dialer_identity=""
+		local resolved_ipv6_dialer_identity=""
+		local updated_line=""
 		[ -n "${line}" ] || continue
-		target_id=$(printf '%s' "${line}" | "${jq_bin}" -r '.target_node_id // empty' 2>/dev/null)
-		target_identity=$(printf '%s' "${line}" | "${jq_bin}" -r '.target_node_identity // empty' 2>/dev/null)
+		updated_line="${line}"
+		target_id=$(printf '%s' "${updated_line}" | "${jq_bin}" -r '.target_node_id // empty' 2>/dev/null)
+		target_identity=$(printf '%s' "${updated_line}" | "${jq_bin}" -r '.target_node_identity // empty' 2>/dev/null)
 		if fss_shunt_target_is_direct "${target_id}" || fss_shunt_target_is_reject "${target_id}"; then
-			printf '%s' "${line}" | "${jq_bin}" -c '.target_node_identity = ""'
-			continue
-		fi
-		if [ -n "${target_id}" ] && fss_shunt_target_is_proxy_node "${target_id}" && [ -z "${target_identity}" ]; then
+			updated_line="$(printf '%s' "${updated_line}" | "${jq_bin}" -c '.target_node_identity = "" | .dialer_node_id = "" | .dialer_node_identity = ""')"
+		elif [ -n "${target_id}" ] && fss_shunt_target_is_proxy_node "${target_id}" && [ -z "${target_identity}" ]; then
 			resolved_identity="$(fss_get_node_identity_by_id "${target_id}" 2>/dev/null)"
 			if [ -n "${resolved_identity}" ]; then
-				printf '%s' "${line}" | "${jq_bin}" -c --arg identity "${resolved_identity}" '.target_node_identity = $identity'
-				continue
+				updated_line="$(printf '%s' "${updated_line}" | "${jq_bin}" -c --arg identity "${resolved_identity}" '.target_node_identity = $identity')"
 			fi
 		fi
-		printf '%s\n' "${line}"
+		dialer_id=$(printf '%s' "${updated_line}" | "${jq_bin}" -r '.dialer_node_id // empty' 2>/dev/null)
+		dialer_identity=$(printf '%s' "${updated_line}" | "${jq_bin}" -r '.dialer_node_identity // empty' 2>/dev/null)
+		case "$(printf '%s' "${dialer_id}" | tr '[:lower:]' '[:upper:]')" in
+		NONE)
+			[ -n "${dialer_identity}" ] && updated_line="$(printf '%s' "${updated_line}" | "${jq_bin}" -c '.dialer_node_id = "NONE" | .dialer_node_identity = ""')"
+			;;
+		"")
+			;;
+		*)
+			if fss_shunt_target_is_proxy_node "${dialer_id}" && [ -z "${dialer_identity}" ]; then
+				resolved_dialer_identity="$(fss_get_node_identity_by_id "${dialer_id}" 2>/dev/null)"
+				[ -n "${resolved_dialer_identity}" ] && updated_line="$(printf '%s' "${updated_line}" | "${jq_bin}" -c --arg identity "${resolved_dialer_identity}" '.dialer_node_identity = $identity')"
+			fi
+			;;
+		esac
+		ipv6_dialer_id=$(printf '%s' "${updated_line}" | "${jq_bin}" -r '.ipv6_dialer_node_id // empty' 2>/dev/null)
+		ipv6_dialer_identity=$(printf '%s' "${updated_line}" | "${jq_bin}" -r '.ipv6_dialer_node_identity // empty' 2>/dev/null)
+		case "$(printf '%s' "${ipv6_dialer_id}" | tr '[:lower:]' '[:upper:]')" in
+		NONE)
+			[ -n "${ipv6_dialer_identity}" ] && updated_line="$(printf '%s' "${updated_line}" | "${jq_bin}" -c '.ipv6_dialer_node_id = "NONE" | .ipv6_dialer_node_identity = ""')"
+			;;
+		"")
+			;;
+		*)
+			if fss_shunt_target_is_proxy_node "${ipv6_dialer_id}" && [ -z "${ipv6_dialer_identity}" ]; then
+				resolved_ipv6_dialer_identity="$(fss_get_node_identity_by_id "${ipv6_dialer_id}" 2>/dev/null)"
+				[ -n "${resolved_ipv6_dialer_identity}" ] && updated_line="$(printf '%s' "${updated_line}" | "${jq_bin}" -c --arg identity "${resolved_ipv6_dialer_identity}" '.ipv6_dialer_node_identity = $identity')"
+			fi
+			;;
+		esac
+		printf '%s\n' "${updated_line}"
 	done | "${jq_bin}" -s -c '.')"
 	[ -n "${new_json}" ] || new_json='[]'
 	if [ "${new_json}" != "${json}" ]; then
@@ -577,6 +614,24 @@ fss_shunt_sync_identity_shadows() {
 		new_default_identity="$(fss_get_node_identity_by_id "${default_target}" 2>/dev/null)"
 		[ -n "${new_default_identity}" ] && dbus set ${FSS_SHUNT_DEFAULT_NODE_IDENTITY_DBUS_KEY}="${new_default_identity}"
 	fi
+	local default_dialer="${ss_basic_shunt_default_dialer_node}"
+	local default_dialer_identity=""
+	local new_default_dialer_identity=""
+	[ -n "${default_dialer}" ] || default_dialer="$(dbus get ${FSS_SHUNT_DEFAULT_DIALER_NODE_DBUS_KEY} 2>/dev/null)"
+	default_dialer_identity="$(dbus get ${FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY} 2>/dev/null)"
+	case "$(printf '%s' "${default_dialer}" | tr '[:lower:]' '[:upper:]')" in
+	NONE)
+		[ -n "${default_dialer_identity}" ] && dbus set ${FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY}=""
+		;;
+	"")
+		;;
+	*)
+		if fss_shunt_target_is_proxy_node "${default_dialer}" && [ -z "${default_dialer_identity}" ]; then
+			new_default_dialer_identity="$(fss_get_node_identity_by_id "${default_dialer}" 2>/dev/null)"
+			[ -n "${new_default_dialer_identity}" ] && dbus set ${FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY}="${new_default_dialer_identity}"
+		fi
+		;;
+	esac
 
 	local ipv6_target="${ss_basic_proxy_ipv6_node}"
 	local ipv6_identity=""
@@ -769,6 +824,91 @@ fss_shunt_target_is_proxy_node() {
 	fss_shunt_node_supported "${target}"
 }
 
+fss_shunt_resolve_dialer_override() {
+	local dialer_id="$1"
+	local dialer_identity="$2"
+	local upper=""
+	local mapped=""
+
+	[ -n "${dialer_id}${dialer_identity}" ] || return 0
+	upper="$(printf '%s' "${dialer_id}" | tr '[:lower:]' '[:upper:]')"
+	if [ "${upper}" = "NONE" ]; then
+		printf 'NONE\n'
+		return 0
+	fi
+	if [ "${upper}" = "UNRESOLVED" ]; then
+		printf 'UNRESOLVED\n'
+		return 0
+	fi
+	if [ -n "${dialer_identity}" ] && { [ -z "${dialer_id}" ] || [ "$(fss_get_node_identity_by_id "${dialer_id}" 2>/dev/null)" != "${dialer_identity}" ]; }; then
+		mapped="$(fss_find_node_id_by_identity "${dialer_identity}" 2>/dev/null)" || mapped=""
+		if [ -n "${mapped}" ]; then
+			dialer_id="${mapped}"
+		else
+			printf 'UNRESOLVED\n'
+			return 0
+		fi
+	fi
+	case "${dialer_id}" in
+	""|*[!0-9]*)
+		printf 'UNRESOLVED\n'
+		return 0
+		;;
+	esac
+	if type fss_node_is_xray_chain_supported >/dev/null 2>&1; then
+		if fss_node_exists "${dialer_id}" && fss_node_is_xray_chain_supported "${dialer_id}"; then
+			printf '%s\n' "${dialer_id}"
+			return 0
+		fi
+	elif fss_shunt_target_is_proxy_node "${dialer_id}"; then
+		printf '%s\n' "${dialer_id}"
+		return 0
+	fi
+	printf 'UNRESOLVED\n'
+	return 0
+}
+
+fss_shunt_spec_make() {
+	local target_id="$1"
+	local dialer_ov="$2"
+
+	[ -n "${target_id}" ] || return 0
+	if fss_shunt_target_is_special "${target_id}" || [ -z "${dialer_ov}" ]; then
+		printf '%s\n' "${target_id}"
+	else
+		printf '%s:%s\n' "${target_id}" "${dialer_ov}"
+	fi
+}
+
+fss_shunt_spec_node_id() {
+	printf '%s\n' "${1%%:*}"
+}
+
+fss_shunt_spec_dialer() {
+	case "$1" in
+	*:*) printf '%s\n' "${1#*:}" ;;
+	esac
+}
+
+fss_shunt_spec_file_key() {
+	local spec="$1"
+	local base="${spec%%:*}"
+	local ov=""
+
+	case "${spec}" in
+	*:*)
+		ov="${spec#*:}"
+		case "$(printf '%s' "${ov}" | tr '[:lower:]' '[:upper:]')" in
+		NONE) printf '%s_d0\n' "${base}" ;;
+		*) printf '%s_d%s\n' "${base}" "${ov}" ;;
+		esac
+		;;
+	*)
+		printf '%s\n' "${base}"
+		;;
+	esac
+}
+
 fss_shunt_target_outbound_tag() {
 	local target="$1"
 
@@ -777,7 +917,7 @@ fss_shunt_target_outbound_tag() {
 	elif fss_shunt_target_is_reject "${target}"; then
 		echo "reject"
 	else
-		echo "proxy${target}"
+		echo "proxy$(fss_shunt_spec_file_key "${target}")"
 	fi
 }
 
@@ -879,6 +1019,25 @@ fss_shunt_get_effective_default_target() {
 	fss_shunt_get_default_node_id
 }
 
+fss_shunt_get_effective_default_spec() {
+	local target=""
+	local dialer_id=""
+	local dialer_identity=""
+	local dialer_ov=""
+
+	target="$(fss_shunt_get_effective_default_target "$1")" || return 1
+	if [ -z "${target}" ] || fss_shunt_target_is_special "${target}"; then
+		printf '%s\n' "${target}"
+		return 0
+	fi
+	dialer_id="${ss_basic_shunt_default_dialer_node:-}"
+	[ -n "${dialer_id}" ] || dialer_id="$(dbus get "${FSS_SHUNT_DEFAULT_DIALER_NODE_DBUS_KEY}" 2>/dev/null)"
+	dialer_identity="${ss_basic_shunt_default_dialer_node_identity:-}"
+	[ -n "${dialer_identity}" ] || dialer_identity="$(dbus get "${FSS_SHUNT_DEFAULT_DIALER_NODE_IDENTITY_DBUS_KEY}" 2>/dev/null)"
+	dialer_ov="$(fss_shunt_resolve_dialer_override "${dialer_id}" "${dialer_identity}")"
+	fss_shunt_spec_make "${target}" "${dialer_ov}"
+}
+
 fss_shunt_get_current_node_id() {
 	local node_id=""
 
@@ -970,7 +1129,7 @@ fss_shunt_runtime_key() {
 	node_config_ts="$(fss_get_node_config_ts)"
 	printf '%s' "${node_config_ts}" | grep -Eq '^[0-9]+$' || node_config_ts="0"
 	ingress_mode="$(fss_shunt_runtime_mode)"
-	printf '%s|%s|%s|%s\n' "${ingress_mode}" "${rule_ts}" "${node_config_ts}" "${ss_basic_proxy_ipv6:-0}"
+	printf '%s|%s|%s|%s|%s\n' "${ingress_mode}" "${rule_ts}" "${node_config_ts}" "${ss_basic_proxy_ipv6:-0}" "${ss_basic_shunt_default_dialer_node:-}"
 }
 
 fss_shunt_runtime_meta_get() {
@@ -1273,6 +1432,9 @@ fss_shunt_prepare_runtime() {
 	local proxy_tmp=""
 	local targets_tmp=""
 	local ipv6_tmp="" ipv6_mode="" ipv6_id="" ipv6_identity="" ipv6_target=""
+	local dialer_id="" dialer_identity="" dialer_ov=""
+	local ipv6_dialer_id="" ipv6_dialer_identity="" ipv6_dialer_ov=""
+	local target_spec="" ipv6_spec=""
 	local count=0
 	local rule_id=""
 	local source_type=""
@@ -1293,8 +1455,11 @@ fss_shunt_prepare_runtime() {
 	if { [ "${FSS_SHUNT_RUNTIME_READY}" = "1" ] && [ "${FSS_SHUNT_RUNTIME_READY_KEY}" = "${runtime_key}" ]; } || fss_shunt_runtime_is_fresh; then
 		FSS_SHUNT_RUNTIME_READY="1"
 		FSS_SHUNT_RUNTIME_READY_KEY="${runtime_key}"
-		if [ "${action}" = "list_targets" ] && [ -s "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ]; then
-			awk -F '|' '$2 ~ /^[0-9]+$/ && !seen[$2]++ {print $2}' "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" || return 1
+		if [ "${action}" = "list_targets" ]; then
+			{
+				[ ! -s "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || awk -F '|' '$2 ~ /^[0-9]+(:.*)?$/ {print $2}' "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
+				[ ! -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || awk -F '|' '$2 ~ /^[0-9]+(:.*)?$/ {print $2}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}"
+			} | awk '!seen[$0]++' || return 1
 		fi
 		return 0
 	fi
@@ -1318,15 +1483,28 @@ fss_shunt_prepare_runtime() {
 	: > "${proxy_tmp}"
 	: > "${targets_tmp}"
 
-	printf '%s' "${json}" | "${jq_bin}" -r '.[]? | select((.enabled // 1 | tostring) != "0") | "\(.id // "" | tostring)\u001f\(.source // "builtin" | tostring)\u001f\(.preset // "" | tostring)\u001f\(.custom_b64 // "" | tostring)\u001f\(.target_node_id // "" | tostring)\u001f\(.ipv6_mode // "inherit")\u001f\(.ipv6_node_id // "" | tostring)\u001f\(.ipv6_node_identity // "" | tostring)\u001f\(.remark // "" | tostring)"' 2>/dev/null > "${tmp_dir}/rules.txt" || { rm -rf "${tmp_dir}"; return 1; }
+	printf '%s' "${json}" | "${jq_bin}" -r '.[]? | select((.enabled // 1 | tostring) != "0") | "\(.id // "" | tostring)\u001f\(.source // "builtin" | tostring)\u001f\(.preset // "" | tostring)\u001f\(.custom_b64 // "" | tostring)\u001f\(.target_node_id // "" | tostring)\u001f\(.ipv6_mode // "inherit")\u001f\(.ipv6_node_id // "" | tostring)\u001f\(.ipv6_node_identity // "" | tostring)\u001f\(.dialer_node_id // "" | tostring)\u001f\(.dialer_node_identity // "" | tostring)\u001f\(.ipv6_dialer_node_id // "" | tostring)\u001f\(.ipv6_dialer_node_identity // "" | tostring)\u001f\(.remark // "" | tostring)"' 2>/dev/null > "${tmp_dir}/rules.txt" || { rm -rf "${tmp_dir}"; return 1; }
 
-	while IFS="${sep}" read -r rule_id source_type preset custom_b64 target_id ipv6_mode ipv6_id ipv6_identity remark
+	while IFS="${sep}" read -r rule_id source_type preset custom_b64 target_id ipv6_mode ipv6_id ipv6_identity dialer_id dialer_identity ipv6_dialer_id ipv6_dialer_identity remark
 	do
 		ipv6_target=""
+		ipv6_spec=""
 		if [ "${ss_basic_proxy_ipv6:-0}" = "1" ]; then
 			case "${ipv6_mode}" in
-			node) ipv6_target="$(fss_shunt_resolve_rule_ipv6_target "${ipv6_id}" "${ipv6_identity}")" || ipv6_target="REJECT" ;;
-			reject) ipv6_target="REJECT" ;;
+			node)
+				ipv6_target="$(fss_shunt_resolve_rule_ipv6_target "${ipv6_id}" "${ipv6_identity}")" || ipv6_target="REJECT"
+				if [ "${ipv6_target}" != "REJECT" ] && [ -n "${ipv6_dialer_id}${ipv6_dialer_identity}" ]; then
+					if type fss_shunt_resolve_dialer_override >/dev/null 2>&1; then
+						ipv6_dialer_ov="$(fss_shunt_resolve_dialer_override "${ipv6_dialer_id}" "${ipv6_dialer_identity}")"
+					else
+						ipv6_dialer_ov="${ipv6_dialer_id}"
+					fi
+					ipv6_spec="${ipv6_target}${ipv6_dialer_ov:+:${ipv6_dialer_ov}}"
+				else
+					ipv6_spec="${ipv6_target}"
+				fi
+				;;
+			reject) ipv6_target="REJECT"; ipv6_spec="REJECT" ;;
 			esac
 		fi
 		case "$(printf '%s' "${target_id}" | tr '[:lower:]' '[:upper:]')" in
@@ -1340,7 +1518,16 @@ fss_shunt_prepare_runtime() {
 		if ! fss_shunt_target_is_special "${target_id}" && ! fss_shunt_target_is_proxy_node "${target_id}"; then
 			target_id=""
 		fi
-		[ -n "${target_id}${ipv6_target}" ] || continue
+		target_spec="${target_id}"
+		if [ -n "${target_id}" ] && ! fss_shunt_target_is_special "${target_id}" && [ -n "${dialer_id}${dialer_identity}" ]; then
+			if type fss_shunt_resolve_dialer_override >/dev/null 2>&1; then
+				dialer_ov="$(fss_shunt_resolve_dialer_override "${dialer_id}" "${dialer_identity}")"
+			else
+				dialer_ov="${dialer_id}"
+			fi
+			target_spec="${target_id}${dialer_ov:+:${dialer_ov}}"
+		fi
+		[ -n "${target_spec}${ipv6_spec}" ] || continue
 		domain_file="${rule_dir}/${rule_id}.domains"
 		ip_file="${rule_dir}/${rule_id}.ips"
 		geoip_file="${rule_dir}/${rule_id}.geoips"
@@ -1356,10 +1543,10 @@ fss_shunt_prepare_runtime() {
 			cat "${rule_proxy_tmp}" >> "${proxy_tmp}"
 		fi
 		rm -f "${rule_proxy_tmp}" >/dev/null 2>&1
-		echo "${rule_id}|${target_id}|${domain_file}|${source_type}|${preset}|${remark}" >> "${active_tmp}"
-		[ -z "${ipv6_target}" ] || printf '%s|%s\n' "${rule_id}" "${ipv6_target}" >> "${ipv6_tmp}"
-		if [ -n "${target_id}" ] && ! fss_shunt_target_is_special "${target_id}"; then
-			printf '%s\n' "${target_id}" >> "${targets_tmp}"
+		echo "${rule_id}|${target_spec}|${domain_file}|${source_type}|${preset}|${remark}" >> "${active_tmp}"
+		[ -z "${ipv6_spec}" ] || printf '%s|%s\n' "${rule_id}" "${ipv6_spec}" >> "${ipv6_tmp}"
+		if [ -n "${target_spec}" ] && ! fss_shunt_target_is_special "${target_spec}"; then
+			printf '%s\n' "${target_spec}" >> "${targets_tmp}"
 		fi
 	done < "${tmp_dir}/rules.txt"
 
@@ -1368,7 +1555,7 @@ fss_shunt_prepare_runtime() {
 	fi
 	rule_count=$(wc -l < "${active_tmp}" 2>/dev/null | tr -d ' ')
 	[ -n "${rule_count}" ] || rule_count=0
-	target_count=$(wc -l < "${targets_tmp}" 2>/dev/null | tr -d ' ')
+	target_count=$(awk -F ':' 'NF && !seen[$1]++ {c++} END {print c+0}' "${targets_tmp}" 2>/dev/null)
 	[ -n "${target_count}" ] || target_count=0
 	if [ "${rule_count}" -gt "${FSS_SHUNT_MAX_RULES}" ]; then
 		head -n "${FSS_SHUNT_MAX_RULES}" "${active_tmp}" > "${active_tmp}.limit"
@@ -1377,12 +1564,22 @@ fss_shunt_prepare_runtime() {
 		rebuild_runtime_lists=1
 	fi
 	if [ "${rebuild_runtime_lists}" = "1" ]; then
-		awk -F '|' '$2 ~ /^[0-9]+$/ && !seen[$2]++ {print $2}' "${active_tmp}" > "${targets_tmp}"
-		target_count=$(wc -l < "${targets_tmp}" 2>/dev/null | tr -d ' ')
+		awk -F '|' '$2 ~ /^[0-9]+(:.*)?$/ && !seen[$2]++ {print $2}' "${active_tmp}" > "${targets_tmp}"
+		target_count=$(awk -F ':' 'NF && !seen[$1]++ {c++} END {print c+0}' "${targets_tmp}" 2>/dev/null)
 		[ -n "${target_count}" ] || target_count=0
 	fi
 	if [ "${target_count}" -gt "${FSS_SHUNT_MAX_TARGETS}" ]; then
-		head -n "${FSS_SHUNT_MAX_TARGETS}" "${targets_tmp}" > "${targets_tmp}.limit"
+		awk -F ':' -v max="${FSS_SHUNT_MAX_TARGETS}" '
+			NF {
+				base = $1
+				if (!(base in keep)) {
+					if (cnt >= max) next
+					keep[base] = 1
+					cnt++
+				}
+				print
+			}
+		' "${targets_tmp}" > "${targets_tmp}.limit"
 		mv -f "${targets_tmp}.limit" "${targets_tmp}"
 		target_count="${FSS_SHUNT_MAX_TARGETS}"
 		awk -F '|' -v OFS='|' '
@@ -1395,7 +1592,10 @@ fss_shunt_prepare_runtime() {
 		rebuild_runtime_lists=1
 	fi
 	if [ "${action}" = "list_targets" ]; then
-		cat "${targets_tmp}" || { rm -rf "${tmp_dir}"; return 1; }
+		{
+			cat "${targets_tmp}"
+			[ ! -s "${ipv6_tmp}" ] || awk -F '|' '$2 ~ /^[0-9]+(:.*)?$/ {print $2}' "${ipv6_tmp}"
+		} | awk '!seen[$0]++' || { rm -rf "${tmp_dir}"; return 1; }
 		rm -rf "${tmp_dir}"
 		return 0
 	fi
@@ -1403,10 +1603,14 @@ fss_shunt_prepare_runtime() {
 		# Preserve the IPv4 targets when stored rules exceed the shared node limit.
 		awk -F '|' 'FILENAME == ARGV[1] { active[$1]=1; next } active[$1]' "${active_tmp}" "${ipv6_tmp}" > "${ipv6_tmp}.active"
 		awk -F '|' -v max="${FSS_SHUNT_MAX_TARGETS}" '
-			FILENAME == ARGV[1] { if (!used[$1]++) count++; next }
-			$2 == "REJECT" || used[$2] { print; next }
-			count < max { used[$2]=1; count++; print; next }
-			{ print $1 "|REJECT" }
+			FILENAME == ARGV[1] { split($1, a, ":"); if (!used[a[1]]++) count++; next }
+			$2 == "REJECT" { print; next }
+			{
+				split($2, b, ":")
+				if (used[b[1]]) { print; next }
+				if (count < max) { used[b[1]]=1; count++; print; next }
+				print $1 "|REJECT"
+			}
 		' "${targets_tmp}" "${ipv6_tmp}.active" > "${FSS_SHUNT_RUNTIME_IPV6_FILE}" || return 1
 		awk -F '|' '$2 != "REJECT" {print $2}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}" >> "${targets_tmp}"
 		sort -u "${targets_tmp}" -o "${targets_tmp}" || return 1
@@ -1586,15 +1790,20 @@ fss_shunt_emit_ipv6_exit_route_rule() {
 }
 
 fss_shunt_rule_ipv6_tag() {
-	local rule_id="$1" target_id=""
+	local rule_id="$1" target_id="" file_key=""
 	[ -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || return 1
 	target_id="$(awk -F '|' -v id="${rule_id}" '$1 == id {print $2; exit}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}")"
 	case "${target_id}" in
 	"") return 1 ;;
 	REJECT) printf 'reject'; return 0 ;;
 	esac
-	if [ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json" ]; then
-		printf 'proxy%s' "${target_id}"
+	case "${target_id}" in
+	*:NONE|*:none) file_key="${target_id%%:*}_d0" ;;
+	*:*) file_key="${target_id%%:*}_d${target_id#*:}" ;;
+	*) file_key="${target_id}" ;;
+	esac
+	if [ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json" ]; then
+		printf 'proxy%s' "${file_key}"
 	else
 		printf 'reject'
 	fi
@@ -1708,7 +1917,8 @@ EOF
 
 fss_shunt_emit_outbounds_json() {
 	local current_id="$1"
-	local node_id=""
+	local spec=""
+	local file_key=""
 	local default_target=""
 	local webrtc_target=""
 	local ipv6_target=""
@@ -1723,34 +1933,48 @@ fss_shunt_emit_outbounds_json() {
 	fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
 	emitted="${emitted}${current_id} "
 
-	default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)"
+	if type fss_shunt_get_effective_default_spec >/dev/null 2>&1; then
+		default_target="$(fss_shunt_get_effective_default_spec 2>/dev/null)"
+	else
+		default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)"
+	fi
 	if [ -n "${default_target}" ] && ! fss_shunt_target_is_special "${default_target}"; then
+		case "${default_target}" in
+		*:NONE|*:none) file_key="${default_target%%:*}_d0" ;;
+		*:*) file_key="${default_target%%:*}_d${default_target#*:}" ;;
+		*) file_key="${default_target}" ;;
+		esac
 		case "${emitted}" in
-		*" ${default_target} "*) ;;
+		*" ${file_key} "*) ;;
 		*)
-			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${default_target}_outbounds.json"
-			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${default_target}_extra_outbounds.json"
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
 			if [ -s "${runtime_out}" ]; then
 				printf ',\n'
 				cat "${runtime_out}"
 				fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
-				emitted="${emitted}${default_target} "
+				emitted="${emitted}${file_key} "
 			fi
 			;;
 		esac
 	fi
 	webrtc_target="$(fss_shunt_get_webrtc_proxy_target 2>/dev/null)"
 	if [ -n "${webrtc_target}" ]; then
+		case "${webrtc_target}" in
+		*:NONE|*:none) file_key="${webrtc_target%%:*}_d0" ;;
+		*:*) file_key="${webrtc_target%%:*}_d${webrtc_target#*:}" ;;
+		*) file_key="${webrtc_target}" ;;
+		esac
 		case "${emitted}" in
-		*" ${webrtc_target} "*) ;;
+		*" ${file_key} "*) ;;
 		*)
-			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${webrtc_target}_outbounds.json"
-			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${webrtc_target}_extra_outbounds.json"
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
 			if [ -s "${runtime_out}" ]; then
 				printf ',\n'
 				cat "${runtime_out}"
 				fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
-				emitted="${emitted}${webrtc_target} "
+				emitted="${emitted}${file_key} "
 			fi
 			;;
 		esac
@@ -1759,51 +1983,66 @@ fss_shunt_emit_outbounds_json() {
 		ipv6_target="$(fss_shunt_get_ipv6_proxy_target 2>/dev/null)"
 	fi
 	if [ -n "${ipv6_target}" ]; then
+		case "${ipv6_target}" in
+		*:NONE|*:none) file_key="${ipv6_target%%:*}_d0" ;;
+		*:*) file_key="${ipv6_target%%:*}_d${ipv6_target#*:}" ;;
+		*) file_key="${ipv6_target}" ;;
+		esac
 		case "${emitted}" in
-		*" ${ipv6_target} "*) ;;
+		*" ${file_key} "*) ;;
 		*)
-			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_outbounds.json"
-			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${ipv6_target}_extra_outbounds.json"
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
 			if [ -s "${runtime_out}" ]; then
 				printf ',\n'
 				cat "${runtime_out}"
 				fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
-				emitted="${emitted}${ipv6_target} "
+				emitted="${emitted}${file_key} "
 			fi
 			;;
 		esac
 	fi
 	if [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
-		while IFS= read -r node_id
+		while IFS= read -r spec
 		do
-			[ -n "${node_id}" ] || continue
-			case "${emitted}" in
-			*" ${node_id} "*) continue ;;
+			[ -n "${spec}" ] || continue
+			case "${spec}" in
+			*:NONE|*:none) file_key="${spec%%:*}_d0" ;;
+			*:*) file_key="${spec%%:*}_d${spec#*:}" ;;
+			*) file_key="${spec}" ;;
 			esac
-			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
-			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
+			case "${emitted}" in
+			*" ${file_key} "*) continue ;;
+			esac
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
 			[ -s "${runtime_out}" ] || continue
 			printf ',\n'
 			cat "${runtime_out}"
 			fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
-			emitted="${emitted}${node_id} "
+			emitted="${emitted}${file_key} "
 		done < "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
 	fi
 	local chain_dep_file="${FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE:-${FSS_SHUNT_RUNTIME_DIR}/chain_deps.txt}"
 	if [ -f "${chain_dep_file}" ]; then
-		while IFS= read -r node_id
+		while IFS= read -r spec
 		do
-			[ -n "${node_id}" ] || continue
-			case "${emitted}" in
-			*" ${node_id} "*) continue ;;
+			[ -n "${spec}" ] || continue
+			case "${spec}" in
+			*:NONE|*:none) file_key="${spec%%:*}_d0" ;;
+			*:*) file_key="${spec%%:*}_d${spec#*:}" ;;
+			*) file_key="${spec}" ;;
 			esac
-			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
-			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
+			case "${emitted}" in
+			*" ${file_key} "*) continue ;;
+			esac
+			runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+			runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
 			[ -s "${runtime_out}" ] || continue
 			printf ',\n'
 			cat "${runtime_out}"
 			fss_shunt_emit_extra_outbounds_file "${runtime_extra}"
-			emitted="${emitted}${node_id} "
+			emitted="${emitted}${file_key} "
 		done < "${chain_dep_file}"
 	fi
 	printf ',\n        {"tag":"direct","protocol":"freedom","settings":{}}'
@@ -1926,11 +2165,16 @@ fss_shunt_make_rule_tag() {
 }
 
 fss_shunt_inherited_ipv6_tag() {
-	local target_id="$1" global_override="$2"
+	local target_id="$1" global_override="$2" file_key=""
 	[ -n "${target_id}" ] || return 1
 	if ! fss_shunt_target_is_special "${target_id}"; then
+		case "${target_id}" in
+		*:NONE|*:none) file_key="${target_id%%:*}_d0" ;;
+		*:*) file_key="${target_id%%:*}_d${target_id#*:}" ;;
+		*) file_key="${target_id}" ;;
+		esac
 		# The global catch-all comes after explicit policies and legacy DIRECT/REJECT.
-		[ -z "${global_override}" ] && [ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json" ] || return 1
+		[ -z "${global_override}" ] && [ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json" ] || return 1
 	fi
 	fss_shunt_target_outbound_tag "${target_id}"
 }
@@ -1940,6 +2184,7 @@ fss_shunt_emit_routing_rules_json() {
 	local first_rule=1
 	local rule_id=""
 	local target_id=""
+	local target_file_key=""
 	local domain_file=""
 	local source_type=""
 	local preset=""
@@ -1963,9 +2208,15 @@ fss_shunt_emit_routing_rules_json() {
 	while IFS='|' read -r rule_id target_id domain_file source_type preset remark
 	do
 		[ -n "${domain_file}" ] || continue
-		if [ -n "${target_id}" ] && ! fss_shunt_target_is_special "${target_id}" &&
-			[ ! -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_id}_outbounds.json" ]; then
-			target_id=""
+		if [ -n "${target_id}" ] && ! fss_shunt_target_is_special "${target_id}"; then
+			case "${target_id}" in
+			*:NONE|*:none) target_file_key="${target_id%%:*}_d0" ;;
+			*:*) target_file_key="${target_id%%:*}_d${target_id#*:}" ;;
+			*) target_file_key="${target_id}" ;;
+			esac
+			if [ ! -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${target_file_key}_outbounds.json" ]; then
+				target_id=""
+			fi
 		fi
 		ipv6_tag=""
 		if [ "${per_rule_ipv6}" = "1" ]; then
@@ -2100,7 +2351,7 @@ fss_shunt_emit_ipv6_ingress_cidrs() {
 
 fss_shunt_write_hot_reload_state() {
 	local out_file="${1:-${FSS_SHUNT_HOT_STATE_FILE}}"
-	local backend=""
+	local active_file="${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
 	local rule_id=""
 	local target_id=""
 	local domain_file=""
@@ -2116,12 +2367,7 @@ fss_shunt_write_hot_reload_state() {
 	local domain_rule_file=""
 	local ip_rule_files=""
 
-	[ -s "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || {
-		: > "${out_file}"
-		return 0
-	}
-
-	backend="$(fss_shunt_rule_backend)"
+	[ -s "${active_file}" ] || active_file=/dev/null
 	: > "${out_file}" || return 1
 	while IFS='|' read -r rule_id target_id domain_file source_type preset remark
 	do
@@ -2152,11 +2398,17 @@ fss_shunt_write_hot_reload_state() {
 				"${ip_rule_csv}" \
 				"prepend" >> "${out_file}"
 		fi
-	done < "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
+	done < "${active_file}"
 
+	local default_spec=""
+	if type fss_shunt_get_effective_default_spec >/dev/null 2>&1; then
+		default_spec="$(fss_shunt_get_effective_default_spec)" || return 1
+	else
+		default_spec="$(fss_shunt_get_effective_default_target)"
+	fi
 	printf '%s|%s|%s|%s|%s|%s|%s\n' \
 		"fss_default" \
-		"$(fss_shunt_get_effective_default_target)" \
+		"${default_spec}" \
 		"" \
 		"" \
 		"" \
@@ -2394,7 +2646,14 @@ fss_shunt_try_prepare_node_tool_runtime_artifacts() {
 }
 
 fss_shunt_postprocess_chain_outbounds() {
-	local ids_file="$1"
+	local specs_file="$1"
+	local plain_needed_file="${2:-}"
+	local spec=""
+	local base_id=""
+	local dialer_ov=""
+	local file_key=""
+	local out_tag=""
+	local base_out=""
 	local node_id=""
 	local runtime_out=""
 	local runtime_extra=""
@@ -2405,11 +2664,90 @@ fss_shunt_postprocess_chain_outbounds() {
 	local raw_json=""
 	local raw_json_file=""
 	local tmp_copy=""
+	local jq_bin=""
+	local variant_bases=""
+	local plain_src=""
 
-	[ -f "${ids_file}" ] || return 1
+	[ -f "${specs_file}" ] || return 1
+	jq_bin="$(fss_pick_jq_bin 2>/dev/null)" || jq_bin="jq"
+
+	# Pass 1: materialize branch-override outbound variants before mutating base outbounds.
+	while IFS= read -r spec
+	do
+		case "${spec}" in
+		*:*) ;;
+		*) continue ;;
+		esac
+		base_id="${spec%%:*}"
+		dialer_ov="${spec#*:}"
+		[ -n "${base_id}" ] || continue
+		case "${spec}" in
+		*:NONE|*:none) file_key="${base_id}_d0" ;;
+		*:*) file_key="${base_id}_d${dialer_ov}" ;;
+		*) file_key="${base_id}" ;;
+		esac
+		out_tag="proxy${file_key}"
+		base_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${base_id}_outbounds.json"
+		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+		runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
+		rm -f "${runtime_out}" "${runtime_extra}" >/dev/null 2>&1
+		if ! fss_chain_resolve_target_hops "${base_id}" "${dialer_ov}" >/dev/null; then
+			fss_shunt_log "❌分流分支 #${spec} 链式代理校验失败：${FSS_CHAIN_ERROR_REASON}"
+			return 1
+		fi
+		first_hop="$(printf '%s\n' "${FSS_CHAIN_RESOLVED_HOPS}" | sed -n '2p')"
+		dp_tag="${first_hop:+proxy${first_hop}}"
+
+		if fss_node_has_custom_multi_outbounds "${base_id}"; then
+			node_type="$(fss_get_node_field_plain "${base_id}" "type" 2>/dev/null)" || return 1
+			if [ "${node_type}" = "3" ]; then
+				raw_json="$(fss_get_node_field_plain "${base_id}" "v2ray_json" 2>/dev/null)" || return 1
+			else
+				raw_json="$(fss_get_node_field_plain "${base_id}" "xray_json" 2>/dev/null)" || return 1
+			fi
+			raw_json_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/.raw_chain_${file_key}.$$.json"
+			printf '%s' "${raw_json}" > "${raw_json_file}" || return 1
+			if ! fss_xray_json_extract_namespaced_outbounds "${raw_json_file}" "${out_tag}" "${runtime_out}" "${runtime_extra}" "${dp_tag}" ""; then
+				rm -f "${raw_json_file}" >/dev/null 2>&1
+				fss_shunt_log "❌分流分支 #${spec} 自定义多出站 JSON 提取失败。"
+				return 1
+			fi
+			rm -f "${raw_json_file}" >/dev/null 2>&1
+		else
+			[ -s "${base_out}" ] || return 1
+			if ! "${jq_bin}" --arg tag "${out_tag}" '.tag = $tag' "${base_out}" > "${runtime_out}" 2>/dev/null; then
+				rm -f "${runtime_out}" >/dev/null 2>&1
+				fss_shunt_log "❌分流分支 #${spec} 复制出站配置失败。"
+				return 1
+			fi
+			if [ -n "${dp_tag}" ]; then
+				if ! fss_xray_inject_dialer_proxy_to_outbound_file "${runtime_out}" "${dp_tag}" "1"; then
+					fss_shunt_log "❌分流分支 #${spec} 注入前置代理 ${dp_tag} 失败。"
+					return 1
+				fi
+			elif type fss_xray_clear_external_dialer_proxy_from_outbound_file >/dev/null 2>&1; then
+				if "${jq_bin}" -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+(_d[0-9]+)?$")' "${runtime_out}" >/dev/null 2>&1; then
+					fss_xray_clear_external_dialer_proxy_from_outbound_file "${runtime_out}" >/dev/null 2>&1 || return 1
+				fi
+			fi
+		fi
+		case " ${variant_bases} " in
+		*" ${base_id} "*) ;;
+		*) variant_bases="${variant_bases}${variant_bases:+ }${base_id}" ;;
+		esac
+	done < "${specs_file}"
+
+	# Pass 2: postprocess plain node outbounds (targets without branch override + chain hop deps).
+	if [ -n "${plain_needed_file}" ] && [ -f "${plain_needed_file}" ]; then
+		plain_src="${plain_needed_file}"
+	else
+		plain_src="${specs_file}"
+	fi
 	while IFS= read -r node_id
 	do
-		[ -n "${node_id}" ] || continue
+		case "${node_id}" in
+		""|*:*) continue ;;
+		esac
 		runtime_out="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
 		runtime_extra="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
 		cache_extra="${FSS_WEBTEST_CACHE_NODE_DIR}/${node_id}_extra_outbounds.json"
@@ -2450,7 +2788,7 @@ fss_shunt_postprocess_chain_outbounds() {
 			fi
 		else
 			if [ -s "${runtime_out}" ] && type fss_xray_clear_external_dialer_proxy_from_outbound_file >/dev/null 2>&1; then
-				if run jq -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+$")' "${runtime_out}" >/dev/null 2>&1; then
+				if "${jq_bin}" -e '(.streamSettings.sockopt.dialerProxy // "") | test("^proxy[0-9]+(_d[0-9]+)?$")' "${runtime_out}" >/dev/null 2>&1; then
 					tmp_copy="${runtime_out}.copy.$$"
 					cp -f "${runtime_out}" "${tmp_copy}" || return 1
 					rm -f "${runtime_out}" >/dev/null 2>&1
@@ -2462,37 +2800,77 @@ fss_shunt_postprocess_chain_outbounds() {
 				ln -sf "${cache_extra}" "${runtime_extra}" || cp -f "${cache_extra}" "${runtime_extra}" || return 1
 			fi
 		fi
-	done < "${ids_file}"
+	done < "${plain_src}"
+
+	# Pass 3: remove clone-only base symlinks when plain proxy<id> is not used.
+	if [ -n "${plain_needed_file}" ] && [ -f "${plain_needed_file}" ] && [ -n "${variant_bases}" ]; then
+		for base_id in ${variant_bases}
+		do
+			if ! grep -Fxq "${base_id}" "${plain_needed_file}" 2>/dev/null; then
+				rm -f "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${base_id}_outbounds.json" "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${base_id}_extra_outbounds.json" >/dev/null 2>&1
+			fi
+		done
+	fi
 	return 0
 }
 
 fss_shunt_try_prepare_webtest_outbounds() {
-	local ids_file="$1"
+	local specs_file="$1"
+	local plain_needed_file="${2:-}"
+	local base_ids_file=""
+	local prep_rc=0
 
-	[ -f "${ids_file}" ] || return 1
-	if fss_shunt_try_prepare_node_tool_runtime_artifacts "${ids_file}"; then
-		fss_shunt_postprocess_chain_outbounds "${ids_file}" || return 1
-		return 0
+	[ -f "${specs_file}" ] || return 1
+	base_ids_file="${specs_file}.base_ids.$$"
+	{
+		awk -F ':' 'NF && $1 ~ /^[0-9]+$/ {print $1}' "${specs_file}"
+		[ -z "${plain_needed_file}" ] || [ ! -f "${plain_needed_file}" ] || awk -F ':' 'NF && $1 ~ /^[0-9]+$/ {print $1}' "${plain_needed_file}"
+	} | sort -u > "${base_ids_file}" || {
+		rm -f "${base_ids_file}" >/dev/null 2>&1
+		return 1
+	}
+	if fss_shunt_try_prepare_node_tool_runtime_artifacts "${base_ids_file}"; then
+		fss_shunt_postprocess_chain_outbounds "${specs_file}" "${plain_needed_file}" || prep_rc=1
+		rm -f "${base_ids_file}" >/dev/null 2>&1
+		return "${prep_rc}"
 	fi
-	fss_refresh_node_json_cache >/dev/null 2>&1 || return 1
-	if fss_shunt_need_webtest_cache_rebuild "${ids_file}"; then
+	fss_refresh_node_json_cache >/dev/null 2>&1 || {
+		rm -f "${base_ids_file}" >/dev/null 2>&1
+		return 1
+	}
+	if fss_shunt_need_webtest_cache_rebuild "${base_ids_file}"; then
 		fss_shunt_log "复用webtest节点配置缓存：检测到缺失或过期，开始增量更新。"
-		sh "${FSS_SHUNT_WEBTEST_HELPER}" ensure_cache_ids_file "${ids_file}" >/dev/null 2>&1 || return 1
+		sh "${FSS_SHUNT_WEBTEST_HELPER}" ensure_cache_ids_file "${base_ids_file}" >/dev/null 2>&1 || {
+			rm -f "${base_ids_file}" >/dev/null 2>&1
+			return 1
+		}
 	fi
-	fss_shunt_link_webtest_cache_outbounds "${ids_file}" || return 1
-	fss_shunt_postprocess_chain_outbounds "${ids_file}" || return 1
+	fss_shunt_link_webtest_cache_outbounds "${base_ids_file}" || {
+		rm -f "${base_ids_file}" >/dev/null 2>&1
+		return 1
+	}
+	fss_shunt_postprocess_chain_outbounds "${specs_file}" "${plain_needed_file}" || prep_rc=1
+	rm -f "${base_ids_file}" >/dev/null 2>&1
+	return "${prep_rc}"
 }
 
 fss_shunt_prune_runtime_targets_by_cache() {
 	local tmp_targets="${FSS_SHUNT_RUNTIME_TARGET_FILE}.tmp.$$"
 	local cache_ids="$1"
-	local node_id=""
+	local spec=""
+	local file_key=""
 
 	# Keep rule candidates intact so a later build can retry unavailable targets.
-	while IFS= read -r node_id
+	while IFS= read -r spec
 	do
-		[ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json" ] || continue
-		printf '%s\n' "${node_id}"
+		[ -n "${spec}" ] || continue
+		case "${spec}" in
+		*:NONE|*:none) file_key="${spec%%:*}_d0" ;;
+		*:*) file_key="${spec%%:*}_d${spec#*:}" ;;
+		*) file_key="${spec}" ;;
+		esac
+		[ -s "${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json" ] || continue
+		printf '%s\n' "${spec}"
 	done < "${cache_ids}" | sort -u > "${tmp_targets}" || return 1
 	mv -f "${tmp_targets}" "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
 }
@@ -2500,17 +2878,33 @@ fss_shunt_prune_runtime_targets_by_cache() {
 # Build a candidate set together with all of its dialers. Only publish the
 # dependency list for a build that succeeded, including after an IPv6 retry.
 fss_shunt_prepare_target_chains() {
-	local targets="$1" node_id="" hops=""
+	local targets="$1" spec="" base_id="" dialer_ov="" hops=""
 	local dep_file="${FSS_SHUNT_RUNTIME_CHAIN_DEP_FILE:-${FSS_SHUNT_RUNTIME_DIR}/chain_deps.txt}"
 	local deps="${dep_file}.tmp" expanded="${FSS_SHUNT_RUNTIME_DIR}/cache_ids.expanded"
+	local plain_needed="${FSS_SHUNT_RUNTIME_DIR}/cache_ids.plain"
 	: > "${deps}" || return 1
-	while IFS= read -r node_id; do
-		[ -n "${node_id}" ] || continue
-		hops="$(fss_chain_resolve_node_hops "${node_id}")" || return 1
+	: > "${plain_needed}" || return 1
+	while IFS= read -r spec; do
+		[ -n "${spec}" ] || continue
+		base_id="${spec%%:*}"
+		dialer_ov=""
+		case "${spec}" in
+		*:*) dialer_ov="${spec#*:}" ;;
+		esac
+		if type fss_chain_resolve_target_hops >/dev/null 2>&1; then
+			hops="$(fss_chain_resolve_target_hops "${base_id}" "${dialer_ov}")" || return 1
+		else
+			hops="$(fss_chain_resolve_node_hops "${base_id}")" || return 1
+		fi
 		printf '%s\n' "${hops}" | sed '1d' >> "${deps}" || return 1
+		if [ -z "${dialer_ov}" ]; then
+			printf '%s\n' "${base_id}" >> "${plain_needed}" || return 1
+		fi
 	done < "${targets}"
+	cat "${deps}" >> "${plain_needed}" || return 1
+	sort -u "${plain_needed}" -o "${plain_needed}" || return 1
 	sort -u "${targets}" "${deps}" > "${expanded}" || return 1
-	fss_shunt_try_prepare_webtest_outbounds "${expanded}" || return 1
+	fss_shunt_try_prepare_webtest_outbounds "${expanded}" "${plain_needed}" || return 1
 	sort -u "${deps}" > "${dep_file}" || return 1
 }
 
@@ -2523,7 +2917,11 @@ fss_shunt_prepare_outbound_cache() {
 	local node_id="" default_target="" webrtc_target="" ipv6_target=""
 
 	printf '%s\n' "${current_id}" > "${ids_file}" || return 1
-	default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)"
+	if type fss_shunt_get_effective_default_spec >/dev/null 2>&1; then
+		default_target="$(fss_shunt_get_effective_default_spec 2>/dev/null)"
+	else
+		default_target="$(fss_shunt_get_effective_default_target 2>/dev/null)"
+	fi
 	if [ -n "${default_target}" ] && ! fss_shunt_target_is_special "${default_target}"; then
 		printf '%s\n' "${default_target}" >> "${ids_file}"
 	fi
@@ -2536,7 +2934,7 @@ fss_shunt_prepare_outbound_cache() {
 		# An explicit IPv6 rule can remain active even when its IPv4 target fails.
 		awk -F '|' '
 			FILENAME == ARGV[1] {explicit[$1]=1; next}
-			!explicit[$1] && $2 ~ /^[0-9]+$/ {print $2}
+			!explicit[$1] && $2 ~ /^[0-9]+(:.*)?$/ {print $2}
 		' "${FSS_SHUNT_RUNTIME_IPV6_FILE}" "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" >> "${ids_file}" || return 1
 	elif [ -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ]; then
 		cat "${FSS_SHUNT_RUNTIME_TARGET_FILE}" >> "${ids_file}" || return 1
@@ -2545,8 +2943,8 @@ fss_shunt_prepare_outbound_cache() {
 	{
 		cat "${ids_file}"
 		[ ! -f "${FSS_SHUNT_RUNTIME_TARGET_FILE}" ] || cat "${FSS_SHUNT_RUNTIME_TARGET_FILE}"
-		[ ! -f "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || awk -F '|' '$2 ~ /^[0-9]+$/ {print $2}' "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
-		[ ! -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || awk -F '|' '$2 ~ /^[0-9]+$/ {print $2}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}"
+		[ ! -f "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}" ] || awk -F '|' '$2 ~ /^[0-9]+(:.*)?$/ {print $2}' "${FSS_SHUNT_RUNTIME_ACTIVE_FILE}"
+		[ ! -s "${FSS_SHUNT_RUNTIME_IPV6_FILE:-}" ] || awk -F '|' '$2 ~ /^[0-9]+(:.*)?$/ {print $2}' "${FSS_SHUNT_RUNTIME_IPV6_FILE}"
 		[ -z "${ipv6_target}" ] || printf '%s\n' "${ipv6_target}"
 	} | sort -u > "${all_ids}" || return 1
 
@@ -2600,12 +2998,16 @@ fss_shunt_build_xray_config() {
 	fss_shunt_prepare_runtime || return 1
 	fss_shunt_prepare_outbound_cache "${current_id}" || return 1
 	fss_shunt_write_hot_reload_state >/dev/null 2>&1 || true
-	default_target="$(fss_shunt_get_effective_default_target)"
+	if type fss_shunt_get_effective_default_spec >/dev/null 2>&1; then
+		default_target="$(fss_shunt_get_effective_default_spec)"
+	else
+		default_target="$(fss_shunt_get_effective_default_target)"
+	fi
 	if fss_shunt_target_is_direct "${default_target}"; then
 		default_outbound_tag="direct"
 	else
 		[ -n "${default_target}" ] || default_target="${current_id}"
-		default_outbound_tag="proxy${default_target}"
+		default_outbound_tag="$(fss_shunt_target_outbound_tag "${default_target}")"
 	fi
 
 	cat > "${tmp_file}" <<-EOF2

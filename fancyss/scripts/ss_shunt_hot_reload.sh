@@ -17,6 +17,8 @@ HOT_BASE_RULE_TS_FILE="${HOT_STATE_DIR}/base_rule_ts"
 HOT_APPLIED_RULE_TS_FILE="${HOT_STATE_DIR}/applied_rule_ts"
 HOT_BASE_RULES_B64_FILE="${HOT_STATE_DIR}/base_rules.b64"
 HOT_BASE_DEFAULT_FILE="${HOT_STATE_DIR}/base_default_node"
+HOT_BASE_DEFAULT_DIALER_FILE="${HOT_STATE_DIR}/base_default_dialer_node"
+HOT_BASE_DEFAULT_DIALER_IDENTITY_FILE="${HOT_STATE_DIR}/base_default_dialer_identity"
 HOT_NEED_DNS_RELOAD_FILE="${HOT_STATE_DIR}/need_dns_reload"
 HOT_APPLIED_PROXY_DOMAINS_SIG_FILE="${HOT_STATE_DIR}/applied_proxy_domains.sig"
 
@@ -46,12 +48,20 @@ hot_require_ready() {
 
 hot_runtime_target_tag() {
 	local target_id="$1"
+	if type fss_shunt_target_outbound_tag >/dev/null 2>&1; then
+		fss_shunt_target_outbound_tag "${target_id}"
+		return 0
+	fi
 	if fss_shunt_target_is_direct "${target_id}"; then
 		echo direct
 	elif fss_shunt_target_is_reject "${target_id}"; then
 		echo reject
 	else
-		echo "proxy${target_id}"
+		case "${target_id}" in
+		*:NONE|*:none) echo "proxy${target_id%%:*}_d0" ;;
+		*:*) echo "proxy${target_id%%:*}_d${target_id#*:}" ;;
+		*) echo "proxy${target_id}" ;;
+		esac
 	fi
 }
 
@@ -199,15 +209,42 @@ hot_append_outbound_to_runtime_conf() {
 	return 0
 }
 
-# Print missing nodes in dialer-first order. A stale loaded outbound must be
+# Print missing specs in dialer-first order. A stale loaded outbound must be
 # rebuilt before a rule or failover route can start using it.
 hot_collect_missing_chain_nodes() {
-	local target_id="$1" hops="" reversed="" hop_id="" dialer_tag="" state=""
-	hops="$(fss_chain_resolve_node_hops "${target_id}")" || return 1
+	local target_spec="$1" base_id="" dialer_ov="" hops="" reversed="" hop_id="" dialer_tag="" state=""
+	local total_hops=0 hop_idx=0 hop_spec="" hop_tag=""
+	base_id="${target_spec%%:*}"
+	case "${target_spec}" in
+	*:*) dialer_ov="${target_spec#*:}" ;;
+	esac
+	if type fss_chain_resolve_target_hops >/dev/null 2>&1; then
+		hops="$(fss_chain_resolve_target_hops "${base_id}" "${dialer_ov}")" || return 1
+	else
+		hops="$(fss_chain_resolve_node_hops "${base_id}")" || return 1
+	fi
 	reversed="$(printf '%s\n' "${hops}" | awk 'NF {ids[++n]=$0} END {for (i=n; i>0; i--) print ids[i]}')" || return 1
 	[ -n "${reversed}" ] || return 1
+	total_hops="$(printf '%s\n' "${reversed}" | awk 'NF {n++} END {print n+0}')"
 	while IFS= read -r hop_id; do
-		state="$(run jq -er --arg tag "proxy${hop_id}" --arg dialer "${dialer_tag}" '
+		[ -n "${hop_id}" ] || continue
+		hop_idx=$((hop_idx + 1))
+		if [ "${hop_idx}" = "${total_hops}" ]; then
+			hop_spec="${target_spec}"
+			if type hot_runtime_target_tag >/dev/null 2>&1; then
+				hop_tag="$(hot_runtime_target_tag "${target_spec}")"
+			else
+				case "${target_spec}" in
+				*:NONE|*:none) hop_tag="proxy${target_spec%%:*}_d0" ;;
+				*:*) hop_tag="proxy${target_spec%%:*}_d${target_spec#*:}" ;;
+				*) hop_tag="proxy${target_spec}" ;;
+				esac
+			fi
+		else
+			hop_spec="${hop_id}"
+			hop_tag="proxy${hop_id}"
+		fi
+		state="$(run jq -er --arg tag "${hop_tag}" --arg dialer "${dialer_tag}" '
 			.outbounds | arrays | map(select(.tag == $tag))
 			| if length == 0 then "missing"
 			  elif length == 1 and (.[0].streamSettings.sockopt.dialerProxy // "") == $dialer
@@ -215,12 +252,12 @@ hot_collect_missing_chain_nodes() {
 			  else error("outbound binding mismatch") end
 		' "${XRAY_RUNTIME_CONF}" 2>/dev/null)" || return 1
 		if [ "${state}" = "missing" ]; then
-			printf '%s\n' "${hop_id}"
+			printf '%s\n' "${hop_spec}"
 		elif [ "${state}" != "loaded" ] || fss_node_has_custom_multi_outbounds "${hop_id}"; then
 			# Internal outbound links require rebuilding the custom JSON graph.
 			return 1
 		fi
-		dialer_tag="proxy${hop_id}"
+		dialer_tag="${hop_tag}"
 	done <<-EOF
 ${reversed}
 EOF
@@ -228,12 +265,17 @@ EOF
 }
 
 hot_ensure_targets_loaded() {
+	local targets_file="${1:-${HOT_NEXT_FILE}}"
 	local line tag target_id domain_files ip_files domain_rules ip_rules place
 	local missing_ids_file="${HOT_STATE_DIR}/missing_ids.$$"
 	local unique_ids_file="${HOT_STATE_DIR}/unique_ids.$$"
+	local plain_ids_file="${HOT_STATE_DIR}/plain_ids.$$"
 	local added_tags=""
 	local added_tag=""
-	local node_id=""
+	local node_spec=""
+	local base_id=""
+	local file_key=""
+	local out_tag=""
 	local outbound_file=""
 	local extra_file=""
 	local extra_idx=0
@@ -241,7 +283,7 @@ hot_ensure_targets_loaded() {
 	local extra_tmp=""
 	local extra_tag=""
 
-	[ -s "${HOT_NEXT_FILE}" ] || return 0
+	[ -s "${targets_file}" ] || return 0
 	: > "${missing_ids_file}" || return 1
 	while IFS='|' read -r tag target_id domain_files ip_files domain_rules ip_rules place
 	do
@@ -259,7 +301,7 @@ hot_ensure_targets_loaded() {
 			rm -f "${missing_ids_file}"
 			return 1
 		fi
-	done < "${HOT_NEXT_FILE}"
+	done < "${targets_file}"
 
 	if [ ! -s "${missing_ids_file}" ]; then
 		rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
@@ -268,28 +310,36 @@ hot_ensure_targets_loaded() {
 
 	# Deduplicate while preserving topological order (outermost hop first)
 	awk '!seen[$0]++' "${missing_ids_file}" > "${unique_ids_file}" && mv -f "${unique_ids_file}" "${missing_ids_file}"
+	awk 'NF && $0 !~ /:/' "${missing_ids_file}" > "${plain_ids_file}"
 	hot_log "检测到未加载的新分流节点，尝试通过 xray api ado 动态注入出站..."
-	if ! fss_shunt_try_prepare_webtest_outbounds "${missing_ids_file}"; then
+	if ! fss_shunt_try_prepare_webtest_outbounds "${missing_ids_file}" "${plain_ids_file}"; then
 		hot_log "生成新分流节点出站配置失败，回退冷启动完整重建。"
-		rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+		rm -f "${missing_ids_file}" "${plain_ids_file}" >/dev/null 2>&1 || true
 		return 1
 	fi
 
-	while IFS= read -r node_id
+	while IFS= read -r node_spec
 	do
-		[ -n "${node_id}" ] || continue
-		outbound_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_outbounds.json"
-		extra_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${node_id}_extra_outbounds.json"
+		[ -n "${node_spec}" ] || continue
+		base_id="${node_spec%%:*}"
+		if type fss_shunt_spec_file_key >/dev/null 2>&1; then
+			file_key="$(fss_shunt_spec_file_key "${node_spec}")"
+		else
+			file_key="${base_id}"
+		fi
+		out_tag="proxy${file_key}"
+		outbound_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_outbounds.json"
+		extra_file="${FSS_SHUNT_RUNTIME_OUTBOUND_DIR}/${file_key}_extra_outbounds.json"
 		if [ ! -s "${outbound_file}" ]; then
-			hot_log "节点 ${node_id} 出站配置缺失，回退冷启动完整重建。"
+			hot_log "节点 ${node_spec} 出站配置缺失，回退冷启动完整重建。"
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-			rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+			rm -f "${missing_ids_file}" "${plain_ids_file}" >/dev/null 2>&1 || true
 			return 1
 		fi
-		if hot_node_needs_helper "${node_id}"; then
-			hot_log "节点 ${node_id} 依赖外部辅助进程，不支持动态注入，回退冷启动完整重建。"
+		if hot_node_needs_helper "${base_id}"; then
+			hot_log "节点 ${base_id} 依赖外部辅助进程，不支持动态注入，回退冷启动完整重建。"
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-			rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+			rm -f "${missing_ids_file}" "${plain_ids_file}" >/dev/null 2>&1 || true
 			return 1
 		fi
 		if [ -s "${extra_file}" ]; then
@@ -298,28 +348,28 @@ hot_ensure_targets_loaded() {
 			do
 				[ -n "${extra_item}" ] || continue
 				extra_idx=$((extra_idx + 1))
-				extra_tmp="${HOT_STATE_DIR}/.extra_${node_id}_${extra_idx}.$$.json"
+				extra_tmp="${HOT_STATE_DIR}/.extra_${file_key}_${extra_idx}.$$.json"
 				printf '%s\n' "${extra_item}" > "${extra_tmp}" || {
 					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					rm -f "${missing_ids_file}" "${plain_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
 					return 1
 				}
 				extra_tag="$(run jq -r '.tag // empty' "${extra_tmp}" 2>/dev/null)"
 				if ! hot_bypass_new_outbound_server "${extra_tmp}"; then
 					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					rm -f "${missing_ids_file}" "${plain_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
 					return 1
 				fi
-				if ! hot_add_outbound_from_file "${node_id}_c${extra_idx}" "${extra_tmp}"; then
+				if ! hot_add_outbound_from_file "${file_key}_c${extra_idx}" "${extra_tmp}"; then
 					hot_log "动态注入自定义前置出站 ${extra_tag:-#${extra_idx}} 失败，回滚本次新增出站。"
 					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					rm -f "${missing_ids_file}" "${plain_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
 					return 1
 				fi
 				[ -n "${extra_tag}" ] && added_tags="${added_tags} ${extra_tag}"
 				if ! hot_append_outbound_to_runtime_conf "${extra_tmp}"; then
 					for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-					rm -f "${missing_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
+					rm -f "${missing_ids_file}" "${plain_ids_file}" "${extra_tmp}" >/dev/null 2>&1 || true
 					return 1
 				fi
 				rm -f "${extra_tmp}" >/dev/null 2>&1 || true
@@ -329,26 +379,26 @@ EOF
 		fi
 		if ! hot_bypass_new_outbound_server "${outbound_file}"; then
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-			rm -f "${missing_ids_file}"
+			rm -f "${missing_ids_file}" "${plain_ids_file}"
 			return 1
 		fi
-		hot_log "动态注入新出站：proxy${node_id}"
-		if ! hot_add_outbound_from_file "${node_id}" "${outbound_file}"; then
-			hot_log "动态注入出站 proxy${node_id} 失败，回滚本次新增出站。"
+		hot_log "动态注入新出站：${out_tag}"
+		if ! hot_add_outbound_from_file "${file_key}" "${outbound_file}"; then
+			hot_log "动态注入出站 ${out_tag} 失败，回滚本次新增出站。"
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-			rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+			rm -f "${missing_ids_file}" "${plain_ids_file}" >/dev/null 2>&1 || true
 			return 1
 		fi
-		added_tags="${added_tags} proxy${node_id}"
+		added_tags="${added_tags} ${out_tag}"
 		hot_append_outbound_to_runtime_conf "${outbound_file}" || {
 			hot_log "同步写入运行时 xray.json 失败，回滚本次新增出站。"
 			for added_tag in ${added_tags}; do hot_remove_outbound "${added_tag}" >/dev/null 2>&1 || true; done
-			rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+			rm -f "${missing_ids_file}" "${plain_ids_file}" >/dev/null 2>&1 || true
 			return 1
 		}
 	done < "${missing_ids_file}"
 
-	rm -f "${missing_ids_file}" >/dev/null 2>&1 || true
+	rm -f "${missing_ids_file}" "${plain_ids_file}" >/dev/null 2>&1 || true
 	return 0
 }
 
@@ -545,6 +595,8 @@ hot_seed_state() {
 	printf '%s\n' "$(hot_current_rule_ts)" > "${HOT_APPLIED_RULE_TS_FILE}"
 	dbus get ss_basic_shunt_rules > "${HOT_BASE_RULES_B64_FILE}"
 	dbus get ss_basic_shunt_default_node > "${HOT_BASE_DEFAULT_FILE}"
+	dbus get ss_basic_shunt_default_dialer_node > "${HOT_BASE_DEFAULT_DIALER_FILE}"
+	dbus get ss_basic_shunt_default_dialer_node_identity > "${HOT_BASE_DEFAULT_DIALER_IDENTITY_FILE}"
 	printf '%s\n' "${sig}" > "${HOT_APPLIED_PROXY_DOMAINS_SIG_FILE}" || return 1
 	rm -f "${HOT_NEED_DNS_RELOAD_FILE}" >/dev/null 2>&1 || true
 }
@@ -723,6 +775,14 @@ hot_reload_revert() {
 		ss_basic_shunt_default_node="$(cat "${HOT_BASE_DEFAULT_FILE}")"
 		dbus set ss_basic_shunt_default_node="${ss_basic_shunt_default_node}"
 	fi
+	if [ -f "${HOT_BASE_DEFAULT_DIALER_FILE}" ]; then
+		ss_basic_shunt_default_dialer_node="$(cat "${HOT_BASE_DEFAULT_DIALER_FILE}")"
+		dbus set ss_basic_shunt_default_dialer_node="${ss_basic_shunt_default_dialer_node}"
+	fi
+	if [ -f "${HOT_BASE_DEFAULT_DIALER_IDENTITY_FILE}" ]; then
+		ss_basic_shunt_default_dialer_node_identity="$(cat "${HOT_BASE_DEFAULT_DIALER_IDENTITY_FILE}")"
+		dbus set ss_basic_shunt_default_dialer_node_identity="${ss_basic_shunt_default_dialer_node_identity}"
+	fi
 	if [ -f "${HOT_BASE_RULE_TS_FILE}" ]; then
 		ss_basic_shunt_rule_ts="$(cat "${HOT_BASE_RULE_TS_FILE}")"
 		dbus set ss_basic_shunt_rule_ts="${ss_basic_shunt_rule_ts}"
@@ -799,16 +859,17 @@ hot_replace_default_routes() {
 	(
 		umask 077
 		target="$1"
+		default_tag="${2:-$1}"
 		work="$(fss_mktemp_dir "${XRAY_RUNTIME_CONF##*/}.switch" "$(dirname "${XRAY_RUNTIME_CONF}")")" || exit 1
 		trap 'rm -rf "${work}"' EXIT
 		trap 'exit 1' INT TERM
 		cp -p "${XRAY_RUNTIME_CONF}" "${work}/previous.json" || exit 1
 		# API 只暴露标签和出站。顺序或内容与磁盘不符时，交由重载重新生成。
 		hot_routes_match_runtime "${work}/previous.json" "${work}/live.json" || exit 1
-		run jq -e --arg target "${target}" '
+		run jq -e --arg target "${target}" --arg fallback "${default_tag}" '
 			def tagged($name): (.ruleTag // "") | test("^fss_" + $name + "(_s_[0-9_]+)?$");
 			.routing.rules as $rules
-			| select(any(.outbounds[]; .tag == $target))
+			| select(any(.outbounds[]; .tag == $target) and any(.outbounds[]; .tag == $fallback))
 			| ($rules | map(select(tagged("in_socks")))) as $socks
 			| ($rules | map(select(tagged("in_dns_udp")))) as $dns
 			| ($rules | map(select(tagged("status_probe")))) as $probe
@@ -820,7 +881,7 @@ hot_replace_default_routes() {
 			| ($rules - $changed) as $other
 			| ($other | map(select(.inboundTag == ["api-in"]))) as $api
 			| .routing.rules = ($api + (($socks + $dns + $probe) | map(.outboundTag = $target))
-			                    + ($other - $api) + ($default | map(.outboundTag = $target)))
+			                    + ($other - $api) + ($default | map(.outboundTag = $fallback)))
 		' "${work}/previous.json" > "${work}/next.json" || exit 1
 
 		assets="$(fss_shunt_xray_asset_dir 2>/dev/null)" || assets=""
@@ -851,7 +912,8 @@ hot_replace_default_routes() {
 }
 
 hot_switch_default_node() {
-	local target_node_id="$1"
+	local target_node_id="$1" default_spec="" default_tag=""
+	local switch_targets="${HOT_STATE_DIR}/switch_targets.$$"
 	case "${target_node_id}" in ''|*[!0-9]*) return 1 ;; esac
 	hot_ensure_state_dir || return 1
 	rm -f "${HOT_NEED_DNS_RELOAD_FILE}" || return 1
@@ -864,8 +926,24 @@ hot_switch_default_node() {
 		hot_log "目标节点依赖外部 helper，回退重载。"
 		return 1
 	fi
-	hot_ensure_single_target_loaded "${target_node_id}" || return 1
-	if ! hot_replace_default_routes "proxy${target_node_id}"; then
+	default_spec="$(fss_shunt_get_effective_default_spec "${target_node_id}")" || return 1
+	case "${default_spec}" in
+	"${target_node_id}")
+		hot_ensure_single_target_loaded "${target_node_id}" || return 1
+		;;
+	"${target_node_id}":*)
+		# Internal routes use the node itself. The fallback uses its branch dialer.
+		printf '|%s|||||\n' "${target_node_id}" "${default_spec}" > "${switch_targets}" || return 1
+		if ! hot_ensure_targets_loaded "${switch_targets}"; then
+			rm -f "${switch_targets}"
+			return 1
+		fi
+		rm -f "${switch_targets}"
+		;;
+	*) return 1 ;;
+	esac
+	default_tag="$(fss_shunt_target_outbound_tag "${default_spec}")" || return 1
+	if ! hot_replace_default_routes "proxy${target_node_id}" "${default_tag}"; then
 		hot_log "整表切换或配置持久化失败，回退重载。"
 		return 1
 	fi
@@ -876,7 +954,7 @@ hot_switch_default_node() {
 	fi
 	fss_shunt_store_default_node "${target_node_id}" || return 1
 	dbus set ss_basic_shunt_rule_ts="$(date +%s)_$$" || return 1
-	hot_log "默认出站、健康探测与 DNS 中继已切换至 proxy${target_node_id}。"
+	hot_log "兜底出站已切换至 ${default_tag}，健康探测与 DNS 中继使用 proxy${target_node_id}。"
 }
 
 exec 9>>"${HOT_LOCK_FILE}" || exit 1

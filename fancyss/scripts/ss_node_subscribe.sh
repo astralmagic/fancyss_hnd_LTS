@@ -3425,24 +3425,14 @@ sub_reference_notice_add(){
 }
 
 sub_parse_shunt_rule_fields(){
-	local rule_json="$1"
-	[ -n "${rule_json}" ] || return 0
-	printf '%s' "${rule_json}" | jq -r '
-		def text($v):
-			if $v == null then
-				""
-			elif ($v | type) == "string" then
-				$v
-			else
-				($v | tostring)
-			end;
-		[
-			(text(.target_node_id) | @base64),
-			(text(.target_node_identity) | @base64),
-			(text(.id) | @base64),
-			(text(.remark) | @base64),
-			(text(.preset) | @base64)
-		] | join("\u001f")
+	# Keep the original compact JSON alongside the fields needed by the shell.
+	printf '%s' "$1" | jq -r '
+		.[]? | [tojson, (
+			.target_node_id, .target_node_identity, .id, .remark, .preset,
+			.dialer_node_id, .dialer_node_identity, .ipv6_mode, .ipv6_node_id,
+			.ipv6_node_identity, .ipv6_dialer_node_id, .ipv6_dialer_node_identity
+			| (. // "" | tostring | @base64)
+		)] | join("\u001f")
 	' 2>/dev/null
 }
 
@@ -3784,7 +3774,8 @@ sub_apply_shunt_reference_rewrite(){
 	local rules_file="${DIR}/shunt_apply_rules.$$"
 	local updated_rules_file="${DIR}/shunt_apply_rules_new.$$"
 	local new_json=""
-	local rule_fields=""
+	local dialer_b64="" dialer_identity_b64="" ipv6_mode_b64=""
+	local ipv6_target_b64="" ipv6_identity_b64="" ipv6_dialer_b64="" ipv6_dialer_identity_b64=""
 	local target_id_b64=""
 	local target_identity_b64=""
 	local rule_id_b64=""
@@ -3833,6 +3824,62 @@ sub_apply_shunt_reference_rewrite(){
 		;;
 	esac
 
+	local default_dialer=""
+	local default_dialer_identity=""
+	local default_dialer_upper=""
+	default_dialer="$(dbus get ss_basic_shunt_default_dialer_node)"
+	default_dialer_identity="$(dbus get ss_basic_shunt_default_dialer_node_identity)"
+	default_dialer_upper="$(printf '%s' "${default_dialer}" | tr '[:lower:]' '[:upper:]')"
+	case "${default_target}" in
+	DIRECT|REJECT)
+		if [ -n "${default_dialer}${default_dialer_identity}" ];then
+			dbus set ss_basic_shunt_default_dialer_node=""
+			dbus set ss_basic_shunt_default_dialer_node_identity=""
+			changed_default=$((changed_default + 1))
+		fi
+		;;
+	*)
+		if [ "${default_dialer_upper}" = "NONE" ];then
+			if [ -n "${default_dialer_identity}" ];then
+				dbus set ss_basic_shunt_default_dialer_node_identity=""
+				changed_default=$((changed_default + 1))
+			fi
+		elif [ -n "${default_dialer}${default_dialer_identity}" ];then
+			mapped_target="$(sub_resolve_reference_new_id "${default_dialer}" "${default_dialer_identity}" strict 2>/dev/null)" || mapped_target=""
+			if [ -n "${mapped_target}" ];then
+				mapped_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+				[ -n "${mapped_identity}" ] || mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)"
+				if [ "${mapped_target}" != "${default_dialer}" ];then
+					dbus set ss_basic_shunt_default_dialer_node="${mapped_target}"
+					changed_default=$((changed_default + 1))
+				fi
+				if [ -n "${mapped_identity}" ] && [ "${mapped_identity}" != "${default_dialer_identity}" ];then
+					dbus set ss_basic_shunt_default_dialer_node_identity="${mapped_identity}"
+					synced_identities=$((synced_identities + 1))
+				fi
+			else
+				if [ -n "${default_dialer_identity}" ];then
+					if [ -n "${default_dialer}" ];then
+						dbus set ss_basic_shunt_default_dialer_node=""
+					fi
+				else
+					if [ "${default_dialer}" != "UNRESOLVED" ];then
+						dbus set ss_basic_shunt_default_dialer_node="UNRESOLVED"
+					fi
+				fi
+				sub_reference_notice_add \
+					"shunt_default_dialer" \
+					"分流兜底前置代理已失效" \
+					"节点分流兜底出站指定的前置代理节点已无法恢复，请进入节点分流页面重新选择。" \
+					"${default_dialer}" \
+					"" \
+					"missing"
+				unresolved=$((unresolved + 1))
+			fi
+		fi
+		;;
+	esac
+
 	local ipv6_target=""
 	local ipv6_identity=""
 	ipv6_target="$(dbus get ss_basic_proxy_ipv6_node)"
@@ -3869,19 +3916,29 @@ sub_apply_shunt_reference_rewrite(){
 		return 0
 	}
 	rules_json=$(printf '%s' "${rules_b64}" | base64 -d 2>/dev/null) || return 0
-	printf '%s' "${rules_json}" | jq -c '.[]?' 2>/dev/null > "${rules_file}" || {
+	sub_parse_shunt_rule_fields "${rules_json}" > "${rules_file}" || {
 		rm -f "${rules_file}" "${updated_rules_file}"
 		return 0
 	}
 	: > "${updated_rules_file}"
-	while IFS= read -r line
+	while IFS="${sep}" read -r line target_id_b64 target_identity_b64 rule_id_b64 remark_b64 preset_b64 \
+		dialer_b64 dialer_identity_b64 ipv6_mode_b64 ipv6_target_b64 ipv6_identity_b64 ipv6_dialer_b64 ipv6_dialer_identity_b64
 	do
 		[ -n "${line}" ] || continue
 		new_line="${line}"
-		rule_fields="$(sub_parse_shunt_rule_fields "${line}")" || rule_fields=""
-		IFS="${sep}" read -r target_id_b64 target_identity_b64 rule_id_b64 remark_b64 preset_b64 <<-EOF
-		${rule_fields}
-		EOF
+		local rule_changed=0
+		local rule_dialer="" rule_dialer_identity="" rule_dialer_upper=""
+		local next_rule_dialer="" next_rule_dialer_identity=""
+		local ipv6_mode="" ipv6_dialer="" ipv6_dialer_identity=""
+		ipv6_target=""
+		ipv6_identity=""
+		[ -z "${dialer_b64}" ] || rule_dialer="$(fss_b64_decode "${dialer_b64}")"
+		[ -z "${dialer_identity_b64}" ] || rule_dialer_identity="$(fss_b64_decode "${dialer_identity_b64}")"
+		[ -z "${ipv6_mode_b64}" ] || ipv6_mode="$(fss_b64_decode "${ipv6_mode_b64}")"
+		[ -z "${ipv6_target_b64}" ] || ipv6_target="$(fss_b64_decode "${ipv6_target_b64}")"
+		[ -z "${ipv6_identity_b64}" ] || ipv6_identity="$(fss_b64_decode "${ipv6_identity_b64}")"
+		[ -z "${ipv6_dialer_b64}" ] || ipv6_dialer="$(fss_b64_decode "${ipv6_dialer_b64}")"
+		[ -z "${ipv6_dialer_identity_b64}" ] || ipv6_dialer_identity="$(fss_b64_decode "${ipv6_dialer_identity_b64}")"
 		target_id=""
 		target_identity=""
 		rule_id=""
@@ -3933,13 +3990,68 @@ sub_apply_shunt_reference_rewrite(){
 			;;
 		esac
 		if [ "${target_changed}" = "1" -o "${identity_changed}" = "1" ];then
-			new_line="$(printf '%s' "${new_line}" | jq -c --arg target "${desired_target}" --arg identity "${desired_identity}" '.target_node_id = $target | .target_node_identity = $identity' 2>/dev/null)"
+			rule_changed=1
 			[ "${target_changed}" = "1" ] && changed_rules=$((changed_rules + 1))
 			[ "${identity_changed}" = "1" ] && synced_identities=$((synced_identities + 1))
 		fi
-		if [ "$(printf '%s' "${new_line}" | jq -r '.ipv6_mode // empty')" = "node" ]; then
-			ipv6_target="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_id // empty')"
-			ipv6_identity="$(printf '%s' "${new_line}" | jq -r '.ipv6_node_identity // empty')"
+		rule_dialer_upper="$(printf '%s' "${rule_dialer}" | tr '[:lower:]' '[:upper:]')"
+		case "${desired_target}" in
+		DIRECT|REJECT)
+			if [ -n "${rule_dialer}${rule_dialer_identity}" ]; then
+				rule_dialer=""
+				rule_dialer_identity=""
+				rule_changed=1
+				changed_rules=$((changed_rules + 1))
+			fi
+			;;
+		*)
+			if [ "${rule_dialer_upper}" = "NONE" ]; then
+				if [ -n "${rule_dialer_identity}" ] || [ "${rule_dialer}" != "NONE" ]; then
+					rule_dialer="NONE"
+					rule_dialer_identity=""
+					rule_changed=1
+					changed_rules=$((changed_rules + 1))
+				fi
+			elif [ -n "${rule_dialer}${rule_dialer_identity}" ]; then
+				mapped_target="$(sub_resolve_reference_new_id "${rule_dialer}" "${rule_dialer_identity}" strict 2>/dev/null)" || mapped_target=""
+				if [ -n "${mapped_target}" ]; then
+					next_rule_dialer="${mapped_target}"
+					next_rule_dialer_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)" || next_rule_dialer_identity=""
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="${rule_dialer_identity}"
+				else
+					if [ -n "${rule_dialer_identity}" ]; then
+						next_rule_dialer=""
+						next_rule_dialer_identity="${rule_dialer_identity}"
+					else
+						next_rule_dialer="UNRESOLVED"
+						next_rule_dialer_identity=""
+					fi
+					echo_date "🧭分流规则前置代理已失效：【${label}】未能解析新前置代理节点。"
+					sub_reference_notice_add \
+						"shunt_rule_dialer" \
+						"分流规则前置代理已失效" \
+						"节点分流规则【${label}】指定的前置代理节点已无法恢复，请进入节点分流页面重新选择。" \
+						"${rule_dialer}" \
+						"" \
+						"missing"
+					unresolved=$((unresolved + 1))
+				fi
+				if [ "${next_rule_dialer}|${next_rule_dialer_identity}" != "${rule_dialer}|${rule_dialer_identity}" ]; then
+					rule_changed=1
+					if [ "${next_rule_dialer}" != "${rule_dialer}" ] && [ -n "${mapped_target}" ]; then
+						changed_rules=$((changed_rules + 1))
+					fi
+					if [ "${next_rule_dialer_identity}" != "${rule_dialer_identity}" ]; then
+						synced_identities=$((synced_identities + 1))
+					fi
+				fi
+				rule_dialer="${next_rule_dialer}"
+				rule_dialer_identity="${next_rule_dialer_identity}"
+			fi
+			;;
+		esac
+		if [ "${ipv6_mode}" = "node" ]; then
 			mapped_target="$(sub_resolve_reference_new_id "${ipv6_target}" "${ipv6_identity}" strict 2>/dev/null)" || mapped_target=""
 			if [ -n "${mapped_target}" ]; then
 				mapped_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)" || mapped_identity=""
@@ -3959,14 +4071,71 @@ sub_apply_shunt_reference_rewrite(){
 				fi
 			fi
 			if [ "${mapped_target}|${mapped_identity}" != "${ipv6_target}|${ipv6_identity}" ]; then
-				new_line="$(printf '%s' "${new_line}" | jq -c --arg target "${mapped_target}" --arg identity "${mapped_identity}" '.ipv6_node_id = $target | .ipv6_node_identity = $identity')" || {
-					rm -f "${rules_file}" "${updated_rules_file}"
-					return 1
-				}
+				ipv6_target="${mapped_target}"
+				ipv6_identity="${mapped_identity}"
+				rule_changed=1
 				if [ -n "${mapped_target}" ]; then
 					changed_rules=$((changed_rules + 1))
 				fi
 			fi
+			rule_dialer_upper="$(printf '%s' "${ipv6_dialer}" | tr '[:lower:]' '[:upper:]')"
+			if [ "${rule_dialer_upper}" = "NONE" ]; then
+				if [ -n "${ipv6_dialer_identity}" ] || [ "${ipv6_dialer}" != "NONE" ]; then
+					ipv6_dialer="NONE"
+					ipv6_dialer_identity=""
+					rule_changed=1
+					changed_rules=$((changed_rules + 1))
+				fi
+			elif [ -n "${ipv6_dialer}${ipv6_dialer_identity}" ]; then
+				mapped_target="$(sub_resolve_reference_new_id "${ipv6_dialer}" "${ipv6_dialer_identity}" strict 2>/dev/null)" || mapped_target=""
+				if [ -n "${mapped_target}" ]; then
+					next_rule_dialer="${mapped_target}"
+					next_rule_dialer_identity="${SUB_REFERENCE_RESOLVED_IDENTITY}"
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="$(fss_get_node_identity_by_id "${mapped_target}" 2>/dev/null)" || next_rule_dialer_identity=""
+					[ -n "${next_rule_dialer_identity}" ] || next_rule_dialer_identity="${ipv6_dialer_identity}"
+				else
+					if [ -n "${ipv6_dialer_identity}" ]; then
+						next_rule_dialer=""
+						next_rule_dialer_identity="${ipv6_dialer_identity}"
+					else
+						next_rule_dialer="UNRESOLVED"
+						next_rule_dialer_identity=""
+					fi
+					echo_date "🧭分流规则 IPv6 前置代理已失效：【${label}】未能解析新 IPv6 前置代理节点。"
+					sub_reference_notice_add \
+						"shunt_rule_ipv6_dialer" \
+						"分流规则 IPv6 前置代理已失效" \
+						"节点分流规则【${label}】指定的 IPv6 前置代理节点已无法恢复，请进入节点分流页面重新选择。" \
+						"${ipv6_dialer}" \
+						"" \
+						"missing"
+					unresolved=$((unresolved + 1))
+				fi
+				if [ "${next_rule_dialer}|${next_rule_dialer_identity}" != "${ipv6_dialer}|${ipv6_dialer_identity}" ]; then
+					rule_changed=1
+					if [ "${next_rule_dialer}" != "${ipv6_dialer}" ] && [ -n "${mapped_target}" ]; then
+						changed_rules=$((changed_rules + 1))
+					fi
+					if [ "${next_rule_dialer_identity}" != "${ipv6_dialer_identity}" ]; then
+						synced_identities=$((synced_identities + 1))
+					fi
+				fi
+				ipv6_dialer="${next_rule_dialer}"
+				ipv6_dialer_identity="${next_rule_dialer_identity}"
+			fi
+		fi
+		if [ "${rule_changed}" = 1 ]; then
+			new_line="$(printf '%s' "${line}" | jq -c \
+				--arg target_node_id "${desired_target}" --arg target_node_identity "${desired_identity}" \
+				--arg dialer_node_id "${rule_dialer}" --arg dialer_node_identity "${rule_dialer_identity}" \
+				--arg ipv6_node_id "${ipv6_target}" --arg ipv6_node_identity "${ipv6_identity}" \
+				--arg ipv6_dialer_node_id "${ipv6_dialer}" --arg ipv6_dialer_node_identity "${ipv6_dialer_identity}" '
+				reduce ($ARGS.named | to_entries[]) as $field (.;
+					if (.[$field.key] // "" | tostring) != $field.value then .[$field.key] = $field.value else . end)
+			')" || {
+				rm -f "${rules_file}" "${updated_rules_file}"
+				return 1
+			}
 		fi
 		printf '%s\n' "${new_line}" >> "${updated_rules_file}"
 	done < "${rules_file}"
