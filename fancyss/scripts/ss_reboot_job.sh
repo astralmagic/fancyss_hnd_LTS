@@ -4,8 +4,16 @@
 
 source /koolshare/scripts/ss_base.sh
 source /koolshare/ss/ssconfig.sh
-ISP_DNS1=$(nvram get wan0_dns|sed 's/ /\n/g'|grep -v 0.0.0.0|grep -v 127.0.0.1|sed -n 1p)
-ISP_DNS2=$(nvram get wan0_dns|sed 's/ /\n/g'|grep -v 0.0.0.0|grep -v 127.0.0.1|sed -n 2p)
+WAN_DNS_RAW=""
+if type fss_get_active_wan_dns_raw >/dev/null 2>&1; then
+	WAN_DNS_RAW="$(fss_get_active_wan_dns_raw 2>/dev/null)"
+else
+	WAN_DNS_RAW="$(nvram get wan0_dns 2>/dev/null)"
+	[ -n "${WAN_DNS_RAW}" ] || WAN_DNS_RAW="$(nvram get wan1_dns 2>/dev/null)"
+	[ -n "${WAN_DNS_RAW}" ] || WAN_DNS_RAW="$(nvram get wan_dns 2>/dev/null)"
+fi
+ISP_DNS1=$(printf '%s\n' "${WAN_DNS_RAW}" | tr ' ' '\n' | grep -v '^0\.0\.0\.0$' | grep -v '^127\.0\.0\.1$' | sed -n 1p)
+ISP_DNS2=$(printf '%s\n' "${WAN_DNS_RAW}" | tr ' ' '\n' | grep -v '^0\.0\.0\.0$' | grep -v '^127\.0\.0\.1$' | sed -n 2p)
 IFIP_DNS1=`echo $ISP_DNS1|grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:"`
 IFIP_DNS2=`echo $ISP_DNS2|grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:"`
 

@@ -52,9 +52,25 @@ refresh_runtime_context() {
 		dbus set ss_basic_version_local="${local_ver}"
 		ss_basic_version_local="${local_ver}"
 	fi
-	ISP_DNS1=$(nvram get wan0_dns | tr ' ' '\n' | grep -v 0.0.0.0 | grep -v 127.0.0.1 | sed -n 1p | grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:")
-	ISP_DNS2=$(nvram get wan0_dns | tr ' ' '\n' | grep -v 0.0.0.0 | grep -v 127.0.0.1 | sed -n 2p | grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:")
-	WAN_IPADDR=$(nvram get wan0_ipaddr 2>/dev/null)
+	local wan_dns_raw=""
+	if type fss_get_active_wan_dns_raw >/dev/null 2>&1; then
+		wan_dns_raw="$(fss_get_active_wan_dns_raw 2>/dev/null)"
+	else
+		wan_dns_raw="$(nvram get wan0_dns 2>/dev/null)"
+		[ -n "${wan_dns_raw}" ] || wan_dns_raw="$(nvram get wan1_dns 2>/dev/null)"
+		[ -n "${wan_dns_raw}" ] || wan_dns_raw="$(nvram get wan_dns 2>/dev/null)"
+	fi
+	ISP_DNS1=$(printf '%s\n' "${wan_dns_raw}" | tr ' ' '\n' | grep -v '^0\.0\.0\.0$' | grep -v '^127\.0\.0\.1$' | sed -n 1p | grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:")
+	ISP_DNS2=$(printf '%s\n' "${wan_dns_raw}" | tr ' ' '\n' | grep -v '^0\.0\.0\.0$' | grep -v '^127\.0\.0\.1$' | sed -n 2p | grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:")
+	if type fss_get_active_wan_ipaddr >/dev/null 2>&1; then
+		WAN_IPADDR="$(fss_get_active_wan_ipaddr 2>/dev/null)"
+	else
+		WAN_IPADDR=$(nvram get wan0_ipaddr 2>/dev/null)
+		if [ -z "${WAN_IPADDR}" ] || [ "${WAN_IPADDR}" = "0.0.0.0" ]; then
+			WAN_IPADDR=$(nvram get wan1_ipaddr 2>/dev/null)
+		fi
+		[ "${WAN_IPADDR}" = "0.0.0.0" ] && WAN_IPADDR=""
+	fi
 	lan_ipaddr=$(nvram get lan_ipaddr)
 	ip_prefix_hex=$(nvram get lan_ipaddr | awk -F "." '{printf ("0x%02x", $1)} {printf ("%02x", $2)} {printf ("%02x", $3)} {printf ("00/0xffffff00\n")}')
 	WAN_ACTION=$(ps | grep /jffs/scripts/wan-start | grep -v grep)
@@ -462,28 +478,48 @@ ipv4_probe_wan_iface() {
 	local unit
 	{
 		for unit in 0 1; do
-			nvram get "wan${unit}_gw_ifname"
-			nvram get "wan${unit}_pppoe_ifname"
-			nvram get "wan${unit}_ifname"
+			nvram get "wan${unit}_gw_ifname" 2>/dev/null
+			nvram get "wan${unit}_pppoe_ifname" 2>/dev/null
+			nvram get "wan${unit}_ifname" 2>/dev/null
 		done
+		nvram get usb_modem_act_dev 2>/dev/null
+		printf '__FSS_ROUTES__\n'
 		ip -4 route show default 2>/dev/null
 	} | awk '
-		NF == 1 { wan[$1] = 1; next }
+		!in_routes {
+			if ($0 == "__FSS_ROUTES__") { in_routes = 1; next }
+			if (NF == 1 && $1 != "") wan[$1] = 1
+			next
+		}
 		$1 == "default" {
+			in_default = 1
 			for (i = 2; i < NF; i++) {
 				if ($i == "dev" && ($(i+1) in wan)) { print $(i+1); exit }
 			}
+			next
 		}
+		in_default && $1 == "nexthop" {
+			for (i = 2; i < NF; i++) {
+				if ($i == "dev" && ($(i+1) in wan)) { print $(i+1); exit }
+			}
+			next
+		}
+		{ in_default = 0 }
 	'
 }
 
 # 收集可直连的 IPv4 DNS，避免 Fail-Closed 重启期间 127.0.0.1 或 router ipset 劫持导致域名解析失败。
 ipv4_probe_dns_servers() {
-	local unit dns_file="${IPV4_PROBE_RESOLV_FILE:-/tmp/resolv.dnsmasq}"
+	local unit units="0 1" dns_file="${IPV4_PROBE_RESOLV_FILE:-/tmp/resolv.dnsmasq}"
+	if type fss_wan_unit_order >/dev/null 2>&1; then
+		units="$(fss_wan_unit_order 2>/dev/null)"
+		[ -n "${units}" ] || units="0 1"
+	fi
 	{
-		for unit in 0 1; do
+		for unit in ${units}; do
 			nvram get "wan${unit}_dns" 2>/dev/null
 		done
+		nvram get wan_dns 2>/dev/null
 		if [ -r "${dns_file}" ]; then
 			awk -F '=' '/^[[:space:]]*server=/{print $2}' "${dns_file}" 2>/dev/null
 		fi
@@ -633,12 +669,56 @@ check_internet6(){
 }
 check_internet6_pre(){
 	# ipv6预检查
-	if [ $(nvram get ipv6_service) == "disabled" ];then
+	if [ "$(nvram get ipv6_service 2>/dev/null)" = "disabled" ];then
 		INTERNET6=0
 		return 1
 	fi
 
-	local ipv6_addr=$(ip addr|grep -A3 -E "eth0|ppp0"|grep "scope global"|grep "inet6"|awk '{print $2}'|awk -F"/" '{print $1}')
+	local unit="" ipv6_addr=""
+	ipv6_addr="$({
+		for unit in 0 1; do
+			nvram get "wan${unit}_gw_ifname" 2>/dev/null
+			nvram get "wan${unit}_pppoe_ifname" 2>/dev/null
+			nvram get "wan${unit}_ifname" 2>/dev/null
+		done
+		nvram get usb_modem_act_dev 2>/dev/null
+		if type fss_wan_default_ipv4_ifaces >/dev/null 2>&1; then
+			fss_wan_default_ipv4_ifaces 2>/dev/null
+		fi
+		printf 'eth0\nppp0\nbr0\n'
+		printf '__FSS_IP_ADDR__\n'
+		ip addr 2>/dev/null
+	} | awk '
+		!in_addr {
+			if ($0 == "__FSS_IP_ADDR__") { in_addr = 1; next }
+			if (NF == 1 && $1 != "" && $1 !~ /^(lo|dummy|ifb|imq|gre|sit|ip6|tun|wg|tap)/) {
+				cand[$1] = 1
+			}
+			next
+		}
+		/^[0-9]+:[[:space:]]+/ {
+			iface = $2
+			sub(/@.*$/, "", iface)
+			sub(/:$/, "", iface)
+			cur = iface
+			next
+		}
+		/^[A-Za-z0-9_.-]+:/ {
+			iface = $1
+			sub(/@.*$/, "", iface)
+			sub(/:$/, "", iface)
+			cur = iface
+			next
+		}
+		cur != "" && (cur in cand) && $1 == "inet6" && $0 ~ /scope global/ {
+			addr = $2
+			sub(/\/.*$/, "", addr)
+			if (addr != "" && addr !~ /^[fF][cCdD]/) {
+				print addr
+				exit
+			}
+		}
+	')"
 	if [ -z "${ipv6_addr}" ];then
 		INTERNET6=0
 		return 1
@@ -967,41 +1047,103 @@ sync_dns_ipv6_policy() {
 	fi
 }
 
+detect_chn_public_ip_url(){
+	local url="$1" timeout="${2:-5}" wan_iface="${3:-}"
+	local port="80" host="" resolved_ip="" out="" ip=""
+	case "${url}" in
+	https://*)
+		port="443"
+		host="${url#https://}"
+		;;
+	http://*)
+		port="80"
+		host="${url#http://}"
+		;;
+	*)
+		host="${url}"
+		;;
+	esac
+	host="${host%%/*}"
+	host="${host%%:*}"
+
+	if type ipv4_probe_resolve_host >/dev/null 2>&1; then
+		resolved_ip="$(ipv4_probe_resolve_host "${host}" 2>/dev/null)" || resolved_ip=""
+	fi
+
+	if [ -n "${wan_iface}" ] && [ -n "${resolved_ip}" ]; then
+		out="$(run curl-fancyss -q -4 -s -k --noproxy '*' --interface "if!${wan_iface}" \
+			--resolve "${host}:${port}:${resolved_ip}" \
+			--connect-timeout 2 -m "${timeout}" "${url}" 2>&1)"
+	elif [ -n "${resolved_ip}" ]; then
+		out="$(run curl-fancyss -q -4 -s -k --noproxy '*' \
+			--resolve "${host}:${port}:${resolved_ip}" \
+			--connect-timeout 2 -m "${timeout}" "${url}" 2>&1)"
+	elif [ -n "${wan_iface}" ]; then
+		out="$(run curl-fancyss -q -4 -s -k --noproxy '*' --interface "if!${wan_iface}" \
+			--connect-timeout 2 -m "${timeout}" "${url}" 2>&1)"
+	else
+		out="$(run curl-fancyss -q -4 -s -k --noproxy '*' \
+			--connect-timeout 2 -m "${timeout}" "${url}" 2>&1)"
+	fi
+
+	ip="$(printf '%s\n' "${out}" | grep -v "Terminated" | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+	if type fss_is_valid_wan_ipv4 >/dev/null 2>&1; then
+		fss_is_valid_wan_ipv4 "${ip}" && printf '%s\n' "${ip}"
+	elif type __valid_ip >/dev/null 2>&1; then
+		ip="$(__valid_ip "${ip}")"
+		[ -n "${ip}" ] && [ "${ip}" != "0.0.0.0" ] && printf '%s\n' "${ip}"
+	elif [ -n "${ip}" ] && [ "${ip}" != "0.0.0.0" ]; then
+		printf '%s\n' "${ip}"
+	fi
+}
+
 check_chn_public_ip(){
 	echo_date "检测[公网出口IPV4地址]和[路由器WAN口IPV4地址]..."
+	local realip_pair="" wan_iface="" probe_url="" wan_pair=""
+	local ROUTER_IP_WAN="${ROUTER_IP_WAN:-}" ROUTER_IP_WAN_SRC=""
 
 	# 5.1 检测路由器公网出口IPV4地址
-	if [ -z "${REMOTE_IP_OUT}" -o "${REMOTE_IP_OUT}" == "null" ];then
-		REMOTE_IP_OUT="$(nvram get wan0_realip_ip)"
-		REMOTE_IP_OUT="$(__valid_ip "${REMOTE_IP_OUT}")"
-		REMOTE_IP_OUT_SRC="nvram: wan0_realip_ip"
+	if [ -z "${REMOTE_IP_OUT}" ] || [ "${REMOTE_IP_OUT}" = "null" ] || [ "${REMOTE_IP_OUT}" = "0.0.0.0" ];then
+		if type fss_get_active_wan_realip_with_src >/dev/null 2>&1; then
+			realip_pair="$(fss_get_active_wan_realip_with_src 2>/dev/null)" || realip_pair=""
+			if [ -n "${realip_pair}" ]; then
+				REMOTE_IP_OUT="${realip_pair%%|*}"
+				REMOTE_IP_OUT_SRC="${realip_pair#*|}"
+			fi
+		else
+			REMOTE_IP_OUT="$(nvram get wan0_realip_ip 2>/dev/null)"
+			REMOTE_IP_OUT="$(__valid_ip "${REMOTE_IP_OUT}")"
+			REMOTE_IP_OUT_SRC="nvram: wan0_realip_ip"
+			if [ -z "${REMOTE_IP_OUT}" ] || [ "${REMOTE_IP_OUT}" = "0.0.0.0" ]; then
+				REMOTE_IP_OUT="$(nvram get wan1_realip_ip 2>/dev/null)"
+				REMOTE_IP_OUT="$(__valid_ip "${REMOTE_IP_OUT}")"
+				REMOTE_IP_OUT_SRC="nvram: wan1_realip_ip"
+			fi
+		fi
+		[ "${REMOTE_IP_OUT}" = "0.0.0.0" ] && REMOTE_IP_OUT=""
 	fi
 
 	if [ -z "${REMOTE_IP_OUT}" ];then
-		echo_date "↪ 本地未获取到公网出口IPV4，尝试在线检测：ip.ddnsto.com"
-		REMOTE_IP_OUT_SRC="http://ip.ddnsto.com"
-		REMOTE_IP_OUT=$(detect_ip ${REMOTE_IP_OUT_SRC} 5 0)
+		if type ipv4_probe_wan_iface >/dev/null 2>&1; then
+			wan_iface="$(ipv4_probe_wan_iface 2>/dev/null)" || wan_iface=""
+		fi
+		for probe_url in https://ip.clang.cn http://whatismyip.akamai.com http://ip.ddnsto.com http://api.myip.com; do
+			if [ -z "${REMOTE_IP_OUT_SRC}" ] || [ "${REMOTE_IP_OUT_SRC#nvram:}" != "${REMOTE_IP_OUT_SRC}" ]; then
+				echo_date "↪ 本地未获取到公网出口IPV4，尝试在线检测：${probe_url}"
+			else
+				echo_date "↪ 切换在线检测源：${probe_url}"
+			fi
+			REMOTE_IP_OUT_SRC="${probe_url}"
+			REMOTE_IP_OUT="$(detect_chn_public_ip_url "${probe_url}" 5 "${wan_iface}")"
+			[ -n "${REMOTE_IP_OUT}" ] && break
+		done
 	fi
 
 	if [ -z "${REMOTE_IP_OUT}" ];then
-		echo_date "↪ 切换在线检测源：ip.clang.cn"
-		REMOTE_IP_OUT_SRC="https://ip.clang.cn"
-		REMOTE_IP_OUT=$(detect_ip ${REMOTE_IP_OUT_SRC} 5 0)
-	fi
-
-	if [ -z "${REMOTE_IP_OUT}" ];then
-		echo_date "↪ 切换在线检测源：whatismyip.akamai.com"
-		REMOTE_IP_OUT_SRC="whatismyip.akamai.com"
-		REMOTE_IP_OUT=$(detect_ip ${REMOTE_IP_OUT_SRC} 5 0)
-	fi
-
-	if [ -z "${REMOTE_IP_OUT}" ];then
-		echo_date "↪ 切换在线检测源：api.myip.com"
-		REMOTE_IP_OUT=$(run curl-fancyss -4sk --connect-timeout 2 http://api.myip.com 2>&1 | grep -v "Terminated" | run jq -r '.ip' | grep -Eo "([0-9]{1,3}[\.]){3}[0-9]{1,3}")
-		REMOTE_IP_OUT_SRC="api.myip.com"
-	fi
-
-	if [ -z "${REMOTE_IP_OUT}" ];then
+		if [ "${FSS_FAIL_CLOSED_RESTART:-0}" = "1" ];then
+			echo_date "⚠️ Fail-Closed 重启期间无法获取国内公网出口IPV4，跳过本次归属检查并继续重启以避免锁定。"
+			return 0
+		fi
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
 		echo_date "+            经多种方法尝试，均无法检测到本机国内出口IP!               +"
 		echo_date "+                 这可能是路由器DNS不通造成的!                      +"
@@ -1011,32 +1153,29 @@ check_chn_public_ip(){
 	fi
 
 	# 5.2 检测路由器WAN口IPV4地址
-	if [ -z "${ROUTER_IP_WAN}" ];then
-		local ROUTER_IP_WAN=$(nvram get wan0_ipaddr)
-		local ROUTER_IP_WAN_SRC="nvram get wan0_ipaddr"
+	if [ -z "${ROUTER_IP_WAN}" ] || [ "${ROUTER_IP_WAN}" = "0.0.0.0" ];then
+		if type fss_get_active_wan_ipaddr_with_src >/dev/null 2>&1; then
+			wan_pair="$(fss_get_active_wan_ipaddr_with_src 2>/dev/null)" || wan_pair=""
+			if [ -n "${wan_pair}" ]; then
+				ROUTER_IP_WAN="${wan_pair%%|*}"
+				ROUTER_IP_WAN_SRC="${wan_pair#*|}"
+			fi
+		else
+			ROUTER_IP_WAN="$(nvram get wan0_ipaddr 2>/dev/null)"
+			ROUTER_IP_WAN_SRC="nvram get wan0_ipaddr"
+			if [ -z "${ROUTER_IP_WAN}" ] || [ "${ROUTER_IP_WAN}" = "0.0.0.0" ]; then
+				ROUTER_IP_WAN="$(nvram get wan1_ipaddr 2>/dev/null)"
+				ROUTER_IP_WAN_SRC="nvram get wan1_ipaddr"
+			fi
+			[ "${ROUTER_IP_WAN}" = "0.0.0.0" ] && ROUTER_IP_WAN=""
+		fi
 	fi
 
 	if [ -z "${ROUTER_IP_WAN}" ];then
-		local ROUTER_IP_WAN=$(ifconfig ppp0|sed -n '2p'|grep -Eo 'inet addr:([0-9]{1,3}[\.]){3}[0-9]{1,3}'|awk -F":" '{print $2}')
-		local ROUTER_IP_WAN_SRC="ipconfig ppp0"
-	fi
-
-	if [ -z "${ROUTER_IP_WAN}" ];then
-		local ROUTER_IP_WAN=$(ip addr show ppp0|grep -w inet|awk '{print $2}'|awk -F "/" '{print $1}')
-		local ROUTER_IP_WAN_SRC="ip addr show ppp0"
-	fi
-
-	if [ -z "${ROUTER_IP_WAN}" ];then
-		local ROUTER_IP_WAN=$(ifconfig eth0|sed -n '2p'|grep -Eo 'inet addr:([0-9]{1,3}[\.]){3}[0-9]{1,3}'|awk -F":" '{print $2}')
-		local ROUTER_IP_WAN_SRC="ipconfig eth0"
-	fi
-
-	if [ -z "${ROUTER_IP_WAN}" ];then
-		local ROUTER_IP_WAN=$(ip addr show eth0|grep -w inet|awk '{print $2}')|awk -F "/" '{print $1}'
-		local ROUTER_IP_WAN_SRC="ip addr show eth0"
-	fi
-	
-	if [ -z "${ROUTER_IP_WAN}" ];then
+		if [ "${FSS_FAIL_CLOSED_RESTART:-0}" = "1" ];then
+			echo_date "⚠️ Fail-Closed 重启期间无法获取路由器WAN口IPV4，跳过本次归属检查并继续重启。"
+			return 0
+		fi
 		echo_date "+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
 		echo_date "+             经多种方法尝试，均无法检测到本机WAN口IP!                +"
 		echo_date "+                请尝试更正此问题后重新启动插件!                     +"
@@ -1326,13 +1465,24 @@ get_lan_cidr() {
 }
 
 get_wan0_cidr() {
-	local netmask=$(nvram get wan0_netmask)
-	local x=${netmask##*255.}
-	set -- 0^^^128^192^224^240^248^252^254^ $(((${#netmask} - ${#x}) * 2)) ${x%%.*}
-	x=${1%%$3*}
-	suffix=$(($2 + (${#x} / 4)))
-	prefix=$(nvram get wan0_ipaddr)
-	if [ -n "$prefix" -a -n "$netmask" ]; then
+	local netmask="" prefix=""
+	if type fss_get_active_wan_netmask >/dev/null 2>&1; then
+		netmask="$(fss_get_active_wan_netmask 2>/dev/null)"
+	else
+		netmask=$(nvram get wan0_netmask 2>/dev/null)
+		[ -n "${netmask}" ] && [ "${netmask}" != "0.0.0.0" ] || netmask=$(nvram get wan1_netmask 2>/dev/null)
+	fi
+	if type fss_get_active_wan_ipaddr >/dev/null 2>&1; then
+		prefix="$(fss_get_active_wan_ipaddr 2>/dev/null)"
+	else
+		prefix=$(nvram get wan0_ipaddr 2>/dev/null)
+		[ -n "${prefix}" ] && [ "${prefix}" != "0.0.0.0" ] || prefix=$(nvram get wan1_ipaddr 2>/dev/null)
+	fi
+	if [ -n "$prefix" ] && [ "$prefix" != "0.0.0.0" ] && [ -n "$netmask" ] && [ "$netmask" != "0.0.0.0" ]; then
+		local x=${netmask##*255.}
+		set -- 0^^^128^192^224^240^248^252^254^ $(((${#netmask} - ${#x}) * 2)) ${x%%.*}
+		x=${1%%$3*}
+		local suffix=$(($2 + (${#x} / 4)))
 		echo $prefix/$suffix
 	else
 		echo ""
@@ -3174,7 +3324,15 @@ start_chinadns_ng(){
 	local TRUST_DNS_2=""
 	local TRUST_DNS_3=""
 	local DNS_REPEATS=""
-	local ISP_DNS1=$(nvram get wan0_dns | sed 's/ /\n/g' | grep -v 0.0.0.0 | grep -v 127.0.0.1 | sed -n 1p | grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:")
+	local wan_dns_raw=""
+	if type fss_get_active_wan_dns_raw >/dev/null 2>&1; then
+		wan_dns_raw="$(fss_get_active_wan_dns_raw 2>/dev/null)"
+	else
+		wan_dns_raw="$(nvram get wan0_dns 2>/dev/null)"
+		[ -n "${wan_dns_raw}" ] || wan_dns_raw="$(nvram get wan1_dns 2>/dev/null)"
+		[ -n "${wan_dns_raw}" ] || wan_dns_raw="$(nvram get wan_dns 2>/dev/null)"
+	fi
+	local ISP_DNS1=$(printf '%s\n' "${wan_dns_raw}" | tr ' ' '\n' | grep -v '^0\.0\.0\.0$' | grep -v '^127\.0\.0\.1$' | sed -n 1p | grep -E "([0-9]{1,3}[\.]){3}[0-9]{1,3}|:")
 
 	# 1. set default value incase of ssconfig.sh restart after upgrade form old verison below 3.3.8
 	set_default "ss_basic_chng" "3"

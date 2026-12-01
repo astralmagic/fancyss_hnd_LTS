@@ -15,10 +15,26 @@ SMARTDNS_RELAY_PORT_BASE=1055
 SMARTDNS_RELAY_PORT_MAX=1070
 
 smartdns_get_wan_dns_raw() {
-	local dns_raw="$(nvram get wan0_dns)"
-	[ -n "${dns_raw}" ] || dns_raw="$(nvram get wan0_dns_r)"
-	[ -n "${dns_raw}" ] || dns_raw="$(nvram get wan_dns)"
-	[ -n "${dns_raw}" ] || dns_raw="$(nvram get wan0_xdns)"
+	local dns_raw="" u=""
+	if type fss_get_active_wan_dns_raw >/dev/null 2>&1; then
+		dns_raw="$(fss_get_active_wan_dns_raw 2>/dev/null)"
+	else
+		local primary_u="0" backup_u="1"
+		if [ "$(nvram get wan1_primary 2>/dev/null)" = "1" ] && [ "$(nvram get wan0_primary 2>/dev/null)" != "1" ]; then
+			primary_u="1"
+			backup_u="0"
+		elif [ "$(nvram get wan0_primary 2>/dev/null)" != "1" ] && [ "$(nvram get wan_unit 2>/dev/null)" = "1" ]; then
+			primary_u="1"
+			backup_u="0"
+		fi
+		dns_raw="$(nvram get "wan${primary_u}_dns" 2>/dev/null)"
+		[ -n "${dns_raw}" ] || dns_raw="$(nvram get "wan${primary_u}_dns_r" 2>/dev/null)"
+		[ -n "${dns_raw}" ] || dns_raw="$(nvram get "wan${primary_u}_xdns" 2>/dev/null)"
+		[ -n "${dns_raw}" ] || dns_raw="$(nvram get wan_dns 2>/dev/null)"
+		[ -n "${dns_raw}" ] || dns_raw="$(nvram get "wan${backup_u}_dns" 2>/dev/null)"
+		[ -n "${dns_raw}" ] || dns_raw="$(nvram get "wan${backup_u}_dns_r" 2>/dev/null)"
+		[ -n "${dns_raw}" ] || dns_raw="$(nvram get "wan${backup_u}_xdns" 2>/dev/null)"
+	fi
 	[ -n "${dns_raw}" ] || dns_raw="223.5.5.5 223.6.6.6"
 	echo "${dns_raw}"
 }
