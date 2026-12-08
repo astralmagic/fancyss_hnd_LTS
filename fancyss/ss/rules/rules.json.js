@@ -14,10 +14,10 @@
   },
   "chnroute": {
     "name": "chnroute.txt",
-    "date": "2026-12-06 08:50",
-    "md5": "34ff9103b46c4f3c97b4ba2a31b806f6",
-    "count": "5738",
-    "count_ip": "346278382",
+    "date": "2026-12-08 14:22",
+    "md5": "8b2d63b70bd2f71b615abc168d079483",
+    "count": "5734",
+    "count_ip": "346277358",
     "source": "merged"
   },
   "chnroute6": {
@@ -29,9 +29,9 @@
   },
   "adslist": {
     "name": "adslist.gz",
-    "date": "2026-12-05 09:35",
-    "md5": "fc7e9e4f6a42996a1b4d74fd5e716bca",
-    "count": "108784",
+    "date": "2026-12-08 14:22",
+    "md5": "1010d5400afa0673282ffec5be7c56d7",
+    "count": "110033",
     "source": "anti-ad",
     "url": "https://anti-ad.net/domains.txt"
   },
