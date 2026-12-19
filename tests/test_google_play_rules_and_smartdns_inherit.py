@@ -394,7 +394,19 @@ smartdns_generate_runtime_conf "{conf}" "{mode}"
             # Mode 1 AAAA policy must exempt chnlist_noipset from parent #6 blocking
             self.assertIn("address /domain-set:chnlist_noipset/-6", conf_cold)
 
-            # 2. Shunt hot reload adds dl.google.com explicitly to shunt_proxy -> removed from chnlist_noipset!
+            # 2a. Adding a descendant subdomain (foo.dl.google.com) to shunt_proxy or black_list
+            # must NOT drop parent direct exception dl.google.com from chnlist_noipset!
+            shunt_proxy.write_text("example.org\nfoo.dl.google.com\n")
+            conf_sub_proxy, derived_sub_proxy = render("sub_proxy.conf", mode="1")
+            self.assertEqual(derived_sub_proxy, {"dl.google.com", "fonts.googleapis.com", "cn.bing.com"})
+            self.assertIn("address /domain-set:chnlist_noipset/-6", conf_sub_proxy)
+
+            (dns_dir / "black_list.txt").write_text("bing.com\nbar.dl.google.com\n")
+            conf_sub_black, derived_sub_black = render("sub_black.conf", mode="1")
+            self.assertEqual(derived_sub_black, {"dl.google.com", "fonts.googleapis.com", "cn.bing.com"})
+            (dns_dir / "black_list.txt").write_text("bing.com\n")
+
+            # 2b. Shunt hot reload adds dl.google.com explicitly to shunt_proxy -> removed from chnlist_noipset!
             shunt_proxy.write_text("example.org\ndl.google.com\n")
             conf_hot_override, derived_override = render("hot_override.conf", mode="1")
             self.assertEqual(derived_override, {"fonts.googleapis.com", "cn.bing.com"})

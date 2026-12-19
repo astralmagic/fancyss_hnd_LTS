@@ -3432,26 +3432,14 @@ smartdns_write_chnlist_noipset_domains() {
 			if (sec == 1) {
 				p[d] = 1
 				o[d] = 1
-				pos = index(d, ".")
-				while (pos > 0) {
-					d = substr(d, pos + 1)
-					anc_o[d] = 1
-					pos = index(d, ".")
-				}
 				next
 			}
 			if (sec == 2) {
 				o[d] = 1
-				pos = index(d, ".")
-				while (pos > 0) {
-					d = substr(d, pos + 1)
-					anc_o[d] = 1
-					pos = index(d, ".")
-				}
 				next
 			}
 			if (sec == 3) {
-				if ((d in seen) || (d in o) || (d in anc_o)) next
+				if ((d in seen) || (d in o)) next
 				orig = d
 				pos = index(d, ".")
 				while (pos > 0) {
