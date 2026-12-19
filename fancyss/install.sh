@@ -1540,6 +1540,329 @@ cleanup_jffs_install_tmp(){
 	fi
 }
 
+install_fs_avail_kb() {
+	local mnt="$1"
+	local val=""
+	val="$(df -Pk 2>/dev/null | awk -v m="${mnt}" '$NF == m {print $4; exit}')"
+	case "${val}" in
+	''|*[!0-9]*)
+		return 1
+		;;
+	esac
+	printf '%s\n' "${val}"
+}
+
+install_path_size_kb() {
+	local target="$1"
+	local kb=""
+	[ -n "${target}" ] && [ ! -L "${target}" ] && [ -e "${target}" ] || {
+		printf '0\n'
+		return 0
+	}
+	kb="$(du -sk "${target}" 2>/dev/null | awk '{print $1; exit}')"
+	case "${kb}" in
+	''|*[!0-9]*)
+		printf '0\n'
+		;;
+	*)
+		printf '%s\n' "${kb}"
+		;;
+	esac
+}
+
+install_path_size_kb_strict() {
+	local target="$1"
+	local du_out="" kb=""
+	[ -n "${target}" ] && [ ! -L "${target}" ] && [ -e "${target}" ] || return 1
+	du_out="$(du -sk "${target}" 2>/dev/null)" || return 1
+	kb="$(printf '%s\n' "${du_out}" | awk '{print $1; exit}')"
+	case "${kb}" in
+	''|*[!0-9]*)
+		return 1
+		;;
+	esac
+	[ "${kb}" -gt 0 ] || return 1
+	printf '%s\n' "${kb}"
+	return 0
+}
+
+install_reclaimable_jffs_kb() {
+	local ks="${FSS_INSTALL_KS_ROOT:-/koolshare}"
+	local total=0 p="" sz=0
+	local pscripts_kb=0
+
+	# /koolshare/ss/* is reclaimed except user postscripts (P*.sh) backed up and restored.
+	if [ -d "${ks}/ss" ] && [ ! -L "${ks}/ss" ]; then
+		for p in "${ks}/ss/"*; do
+			[ -e "${p}" ] && [ ! -L "${p}" ] || continue
+			sz="$(install_path_size_kb "${p}")"
+			total=$((total + sz))
+		done
+		for p in "${ks}/ss/postscripts/P"*.sh; do
+			[ -f "${p}" ] && [ ! -L "${p}" ] || continue
+			sz="$(install_path_size_kb "${p}")"
+			pscripts_kb=$((pscripts_kb + sz))
+		done
+		if [ "${total}" -gt "${pscripts_kb}" ]; then
+			total=$((total - pscripts_kb))
+		else
+			total=0
+		fi
+	fi
+
+	for p in "${ks}/scripts/ss_"* "${ks}/webs/Module_shadowsocks"*; do
+		[ -e "${p}" ] && [ ! -L "${p}" ] || continue
+		sz="$(install_path_size_kb "${p}")"
+		total=$((total + sz))
+	done
+
+	# Only count non-symlink binaries actually removed by install_now (never xray, rollback dirs, jq, websocketd).
+	for p in \
+		rss-redir rss-tunnel rss-local obfs-local dns2socks kcptun chinadns-ng fss-dns-filter \
+		curl-fancyss hysteria2 haveged naive anytls-zig ipt2socks dnsclient smartdns \
+		dig speederv1 speederv2 udp2raw tuic-client \
+		v2ray uredir dns-ecs-forcer dns2tcp sslocal httping v2ray-plugin trojan haproxy \
+		dohclient dohclient-cache v2ctl dnsmasq Pcap_DNSProxy cdns chinadns chinadns1 \
+		https_dns_proxy pdu koolgame dnscrypt-proxy resolveip ss-redir ss-tunnel ss-local
+	do
+		if [ -f "${ks}/bin/${p}" ] && [ ! -L "${ks}/bin/${p}" ]; then
+			sz="$(install_path_size_kb "${ks}/bin/${p}")"
+			total=$((total + sz))
+		fi
+	done
+
+	for p in \
+		icon-shadowsocks.png arrow-down.gif arrow-up.gif ss-menu.js qrcode.js tablednd.js \
+		shadowsocks.css fancyss.css all.png gfw.png chn.png game.png
+	do
+		if [ -f "${ks}/res/${p}" ] && [ ! -L "${ks}/res/${p}" ]; then
+			sz="$(install_path_size_kb "${ks}/res/${p}")"
+			total=$((total + sz))
+		fi
+	done
+
+	printf '%s\n' "${total}"
+}
+
+install_reclaimable_data_kb() {
+	local data_root="${FSS_INSTALL_DATA_ROOT:-/data}"
+	local total=0 p="" sz=0
+	[ -d "${data_root}" ] || {
+		printf '0\n'
+		return 0
+	}
+	# Only count non-Xray binaries removed from /data; strictly exclude /data/xray and rollback staging.
+	for p in v2ray hysteria2 naive anytls-zig sslocal rss-local rss-redir ss-local ss-redir ss-tunnel; do
+		if [ -f "${data_root}/${p}" ] && [ ! -L "${data_root}/${p}" ]; then
+			sz="$(install_path_size_kb "${data_root}/${p}")"
+			total=$((total + sz))
+		fi
+	done
+	printf '%s\n' "${total}"
+}
+
+install_data_offload_bins() {
+	printf '%s\n' "v2ray hysteria2 naive tuic-client anytls-zig sslocal rss-local rss-tunnel rss-redir"
+}
+
+precheck_install_space() {
+	local phase="${1:-readonly}"
+	local pkg_dir="${2:-${DIR}}"
+	local ks="${FSS_INSTALL_KS_ROOT:-/koolshare}"
+	local data_root="${FSS_INSTALL_DATA_ROOT:-/data}"
+	local jffs_avail="" data_avail="" data_ok=0
+	local reclaim_jffs=0 reclaim_data=0
+	local xray_src="${pkg_dir}/bin/xray"
+	local xray_bin="${xri_bin:-${ks}/bin/xray}"
+	local xray_data="${xri_data:-${data_root}/xray}"
+	local xray_kb=0 xray_jffs_need=0 xray_data_need=0
+	local xray_plan="reused"
+	local offload_data_need=0 excluded_bins="" bin="" bin_kb=0
+	local data_budget=0 jffs_tree_need=0 jffs_pack_need=""
+	local jffs_fs_type="" jffs_base_need=0 space_basis="" margin=0
+	local jffs_peak_need=0 jffs_eff_avail=0 data_peak_need=0 data_eff_avail=0
+	local cur_md5="" new_md5="" cur_ws_md5="" new_ws_md5=""
+	local tmp_tar="${TMPDIR:-/tmp}/fss_precheck_size.$$.tar.gz"
+	local tmp_stage="${TMPDIR:-/tmp}/fss_precheck_tree.$$"
+	local tmp_pkg="${tmp_stage}/shadowsocks"
+
+	if ! jffs_avail="$(install_fs_avail_kb /jffs)"; then
+		echo_date "安装前空间预检(${phase})失败：无法获取 /jffs 分区可用空间（df 读数异常）。"
+		return 1
+	fi
+
+	if [ -d "${data_root}" ] && [ -w "${data_root}" ]; then
+		if data_avail="$(install_fs_avail_kb /data)"; then
+			data_ok=1
+		else
+			data_ok=0
+			data_avail=0
+		fi
+	else
+		data_ok=0
+		data_avail=0
+	fi
+
+	reclaim_jffs="$(install_reclaimable_jffs_kb)"
+	reclaim_data="$(install_reclaimable_data_kb)"
+
+	# Phase 1 (readonly): predict Xray staging destination without mutating flash.
+	# Phase 2 (post_stage): Xray is already staged or reused (and removed from pkg_dir/bin/xray),
+	# so additional Xray staging cost is 0 (avoid double-counting already-staged core).
+	if [ "${phase}" = "readonly" ]; then
+		if [ ! -s "${xray_src}" ] || [ -L "${xray_src}" ]; then
+			echo_date "安装前空间预检(readonly)失败：安装包缺少有效 Xray 核心。"
+			return 1
+		fi
+		if ! xray_kb="$(install_path_size_kb_strict "${xray_src}")"; then
+			echo_date "安装前空间预检(readonly)失败：无法获取新 Xray 核心大小（du 读数异常）。"
+			return 1
+		fi
+		new_md5="$(md5_file "${xray_src}" 2>/dev/null || true)"
+		cur_md5="$(md5_file "${xray_bin}" 2>/dev/null || true)"
+		if [ -f "${xray_bin}" ] && [ -x "${xray_bin}" ] && [ -n "${new_md5}" ] && [ "${new_md5}" = "${cur_md5}" ]; then
+			xray_plan="reuse"
+			xray_jffs_need=0
+			xray_data_need=0
+		elif { [ ! -e "${xray_bin}" ] || [ -L "${xray_bin}" ]; } &&
+		     [ ! -L "${xray_data}" ] && [ ! -d "${xray_data}" ] &&
+		     [ "${data_ok}" = "1" ] && [ "${data_avail}" -gt "$((xray_kb + 256))" ]; then
+			xray_plan="stage:/data"
+			xray_data_need="${xray_kb}"
+			xray_jffs_need=0
+		else
+			xray_plan="stage:/jffs"
+			xray_jffs_need="${xray_kb}"
+			xray_data_need=0
+		fi
+		# Exclude pkg_dir/bin/xray from non-Xray candidate tree size (accounted separately above).
+		excluded_bins="${excluded_bins} xray"
+	else
+		if [ "${xri_reuse:-0}" = "1" ]; then
+			xray_plan="reused"
+		else
+			xray_plan="staged:${xri_target:-unknown}"
+		fi
+		# If caller left bin/xray in place in a partial test, avoid double counting.
+		if [ -f "${xray_src}" ] && [ ! -L "${xray_src}" ]; then
+			excluded_bins="${excluded_bins} xray"
+		fi
+	fi
+
+	# Immediate staging headroom check in readonly phase (xri_stage runs BEFORE deleting old files).
+	if [ "${phase}" = "readonly" ]; then
+		if [ "${xray_jffs_need}" -gt 0 ] && [ "${jffs_avail}" -le "$((xray_jffs_need + 256))" ]; then
+			echo_date "安装前空间预检(readonly)失败：/jffs 当前剩余 ${jffs_avail}KB，不足以暂存新 Xray（需 ${xray_jffs_need}KB + 256KB 安全余量）。"
+			return 1
+		fi
+		if [ "${xray_data_need}" -gt 0 ] && [ "${data_avail}" -le "$((xray_data_need + 256))" ]; then
+			echo_date "安装前空间预检(readonly)失败：/data 当前剩余 ${data_avail}KB，不足以暂存新 Xray（需 ${xray_data_need}KB + 256KB 安全余量）。"
+			return 1
+		fi
+	fi
+
+	# Simulate non-Xray /data offload using exact same candidate list and 256KB reserve as install_now.
+	if [ "${data_ok}" = "1" ]; then
+		data_budget=$((data_avail - xray_data_need + reclaim_data))
+		for bin in $(install_data_offload_bins); do
+			if [ -f "${pkg_dir}/bin/${bin}" ] && [ ! -L "${pkg_dir}/bin/${bin}" ]; then
+				if ! bin_kb="$(install_path_size_kb_strict "${pkg_dir}/bin/${bin}")"; then
+					echo_date "安装前空间预检(${phase})失败：无法获取核心 ${bin} 大小（du 读数异常）。"
+					return 1
+				fi
+				if [ "${bin_kb}" -lt "$((data_budget - offload_data_need - 256))" ]; then
+					offload_data_need=$((offload_data_need + bin_kb))
+					excluded_bins="${excluded_bins} ${bin}"
+				fi
+			fi
+		done
+	fi
+
+	# Record binaries that install_now skips copying onto /jffs.
+	if [ -f "${pkg_dir}/bin/curl-fancyss" ] && [ -n "$(curl -V 2>/dev/null | grep -Eo proxy || true)" ]; then
+		excluded_bins="${excluded_bins} curl-fancyss"
+	fi
+	if [ -f "${pkg_dir}/bin/jq" ] && [ -f /usr/bin/jq ]; then
+		excluded_bins="${excluded_bins} jq"
+	fi
+	if [ -f "${pkg_dir}/bin/uredir" ] && [ -n "$(which socat 2>/dev/null || true)" ]; then
+		excluded_bins="${excluded_bins} uredir"
+	fi
+	if [ -f "${pkg_dir}/bin/websocketd" ] && [ -f "${ks}/bin/websocketd" ]; then
+		cur_ws_md5="$(md5_file "${ks}/bin/websocketd" 2>/dev/null || true)"
+		new_ws_md5="$(md5_file "${pkg_dir}/bin/websocketd" 2>/dev/null || true)"
+		if [ -n "${cur_ws_md5}" ] && [ "${cur_ws_md5}" = "${new_ws_md5}" ]; then
+			excluded_bins="${excluded_bins} websocketd"
+		fi
+	fi
+
+	# Measure the exact remaining candidate file set via a hardlinked mirror (0 extra tmpfs data)
+	# so JFFS2/UBIFS compressed size matches install_now's final tar -cz check identically.
+	rm -rf "${tmp_stage}" "${tmp_tar}" >/dev/null 2>&1 || true
+	if ! mkdir -p "${tmp_stage}" || ! { cp -al "${pkg_dir}" "${tmp_pkg}" 2>/dev/null || cp -a "${pkg_dir}" "${tmp_pkg}"; }; then
+		rm -rf "${tmp_stage}" "${tmp_tar}" >/dev/null 2>&1 || true
+		echo_date "安装前空间预检(${phase})失败：无法创建临时空间核算视图。"
+		return 1
+	fi
+	for bin in ${excluded_bins}; do
+		rm -f "${tmp_pkg}/bin/${bin}" >/dev/null 2>&1 || true
+	done
+
+	if ! jffs_tree_need="$(install_path_size_kb_strict "${tmp_pkg}")"; then
+		rm -rf "${tmp_stage}" "${tmp_tar}" >/dev/null 2>&1 || true
+		echo_date "安装前空间预检(${phase})失败：无法获取候选安装目录大小（du 读数异常）。"
+		return 1
+	fi
+	jffs_fs_type="$(mount 2>/dev/null | awk '$3 == "/jffs" {print $5; exit}')"
+	case "${jffs_fs_type}" in
+	ext2|ext3|ext4)
+		jffs_base_need="${jffs_tree_need}"
+		space_basis="候选文件夹占用"
+		;;
+	*)
+		if tar -cz -f "${tmp_tar}" -C "${tmp_stage}" "shadowsocks" >/dev/null 2>&1 && [ -s "${tmp_tar}" ]; then
+			if ! jffs_pack_need="$(install_path_size_kb_strict "${tmp_tar}")"; then
+				rm -rf "${tmp_stage}" "${tmp_tar}" >/dev/null 2>&1 || true
+				echo_date "安装前空间预检(${phase})失败：无法获取候选压缩包大小（du 读数异常）。"
+				return 1
+			fi
+		else
+			jffs_pack_need="${jffs_tree_need}"
+		fi
+		jffs_base_need="${jffs_pack_need}"
+		space_basis="候选包大小"
+		;;
+	esac
+	rm -rf "${tmp_stage}" "${tmp_tar}" >/dev/null 2>&1 || true
+
+	margin=$((jffs_base_need / 10))
+	[ "${margin}" -lt 2048 ] && margin=2048
+	jffs_peak_need=$((jffs_base_need + xray_jffs_need + margin))
+	jffs_eff_avail=$((jffs_avail + reclaim_jffs))
+	[ -n "${jffs_fs_type}" ] || jffs_fs_type="unknown"
+
+	echo_date "安装前空间预检(${phase})：Xray计划=${xray_plan}；/jffs(${jffs_fs_type}) 当前${jffs_avail}KB + 可回收${reclaim_jffs}KB = ${jffs_eff_avail}KB，预计峰值需${jffs_peak_need}KB（${space_basis}${jffs_base_need}KB + Xray暂存${xray_jffs_need}KB + 余量${margin}KB）"
+	if [ "${data_ok}" = "1" ]; then
+		data_peak_need=$((xray_data_need + offload_data_need + 256))
+		data_eff_avail=$((data_avail + reclaim_data))
+		echo_date "安装前空间预检(${phase})：/data 当前${data_avail}KB + 可回收${reclaim_data}KB = ${data_eff_avail}KB，预计使用${xray_data_need}KB(Xray) + ${offload_data_need}KB(外置核心) + 256KB余量"
+		if [ $((xray_data_need + offload_data_need)) -gt 0 ] && [ "${data_eff_avail}" -le "${data_peak_need}" ]; then
+			echo_date "安装前空间预检(${phase})失败：/data 分区空间不足，已中止安装（旧服务与配置未改动）。"
+			return 1
+		fi
+	else
+		echo_date "安装前空间预检(${phase})：/data 不可用或不可写，所有核心按 /jffs 空间核算。"
+	fi
+
+	if [ "${jffs_eff_avail}" -le "${jffs_peak_need}" ]; then
+		echo_date "安装前空间预检(${phase})失败：/jffs 分区空间不足，已中止安装（旧服务与配置未改动）。"
+		return 1
+	fi
+
+	echo_date "安装前空间预检(${phase})通过！"
+	return 0
+}
+
 install_copy(){
 	cp -rf "$@" || {
 		echo_date "复制安装文件到目标目录失败，请检查剩余空间。"
@@ -1567,6 +1890,11 @@ install_now(){
 	local DESCR="科学上网 ${PKG_TYPE} for AsusWRT/Merlin platform"
 	echo_date "安装版本：${PKG_NAME}_${PKG_ARCH}_${PKG_TYPE}_${PLVER}"
 	
+	# Phase 1: read-only space precheck before staging Xray, stopping service, or touching flash.
+	if ! precheck_install_space "readonly" "${DIR}"; then
+		exit_install 1
+	fi
+
 	# Stage before stopping services or removing any installed files.
 	if [ ! -r "${DIR}/scripts/ss_xray_install.sh" ]; then
 		echo_date "缺少 Xray 安装脚本，已中止升级。"
@@ -1575,6 +1903,12 @@ install_now(){
 	. "${DIR}/scripts/ss_xray_install.sh"
 	if ! xri_stage "${DIR}/bin/xray" || ! rm -f "${DIR}/bin/xray"; then
 		echo_date "Xray 缺失、写入失败或无法执行，已中止升级。"
+		exit_install 1
+	fi
+
+	# Phase 2: re-verify /jffs and /data headroom after Xray reuse/staging is finalized,
+	# still before stopping service, moving P-scripts, migrating config, or deleting old files.
+	if ! precheck_install_space "post_stage" "${DIR}"; then
 		exit_install 1
 	fi
 
@@ -1771,45 +2105,58 @@ install_now(){
 	if [ "$?" == "0" ];then
 		# 检测data分区剩余空间
 		echo_date "检测/data分区剩余空间..."
-		local SPACE_DATA_AVAL1=$(df -Pk | awk '$NF == "/data" {print $4; exit}')
-		echo_date "/data分区剩余空间为：${SPACE_DATA_AVAL1}KB"
-		local _BINS="v2ray hysteria2 naive tuic-client anytls-zig sslocal rss-local rss-tunnel rss-redir"
-		for _BIN in ${_BINS}
-		do
-			if [ -f "/tmp/shadowsocks/bin/${_BIN}" ];then
-				local SPACE_DATA_AVAL1=$(df -Pk | awk '$NF == "/data" {print $4; exit}')
-				local SPACE_DATA_AVAL2=$((${SPACE_DATA_AVAL1} - 256))
-				local BIN_SIZE=$(du /tmp/shadowsocks/bin/${_BIN} | awk '{print $1}')
-				if [ "${BIN_SIZE}" -lt "${SPACE_DATA_AVAL2}" ];then
-					echo_date "将${_BIN}安装到/data分区..."
-					mv "/tmp/shadowsocks/bin/${_BIN}" /data/ &&
-						chmod +x "/data/${_BIN}" &&
-						ln -sf "/data/${_BIN}" "/koolshare/bin/${_BIN}" || {
-						echo_date "安装 ${_BIN} 到 /data 失败，退出安装。"
-						exit_install 1
-					}
+		local SPACE_DATA_AVAL1="$(install_fs_avail_kb /data 2>/dev/null || true)"
+		if [ -n "${SPACE_DATA_AVAL1}" ]; then
+			echo_date "/data分区剩余空间为：${SPACE_DATA_AVAL1}KB"
+			local _BINS="$(install_data_offload_bins)"
+			for _BIN in ${_BINS}
+			do
+				if [ -f "/tmp/shadowsocks/bin/${_BIN}" ];then
+					SPACE_DATA_AVAL1="$(install_fs_avail_kb /data 2>/dev/null || true)"
+					[ -n "${SPACE_DATA_AVAL1}" ] || break
+					local SPACE_DATA_AVAL2=$((${SPACE_DATA_AVAL1} - 256))
+					local BIN_SIZE=$(du /tmp/shadowsocks/bin/${_BIN} | awk '{print $1}')
+					if [ "${BIN_SIZE}" -lt "${SPACE_DATA_AVAL2}" ];then
+						echo_date "将${_BIN}安装到/data分区..."
+						mv "/tmp/shadowsocks/bin/${_BIN}" /data/ &&
+							chmod +x "/data/${_BIN}" &&
+							ln -sf "/data/${_BIN}" "/koolshare/bin/${_BIN}" || {
+							echo_date "安装 ${_BIN} 到 /data 失败，退出安装。"
+							exit_install 1
+						}
+					fi
+					sync
 				fi
-				sync
-			fi
-		done
+			done
+		else
+			echo_date "/data分区剩余空间读数异常，跳过 /data 外置，继续按 /jffs 安装。"
+		fi
 	fi
 
 	# 检测jffs储存空间是否足够
 	echo_date "检测jffs分区剩余空间..."
 
-	SPACE_AVAL=$(df -Pk | awk '$NF == "/jffs" {print $4; exit}')
+	if ! SPACE_AVAL="$(install_fs_avail_kb /jffs)"; then
+		echo_date "无法获取 /jffs 分区剩余空间（df 读数异常），退出安装！"
+		exit_install 1
+	fi
 	JFFS_FS_TYPE=$(mount | awk '$3 == "/jffs" {print $5; exit}')
-	SPACE_TREE_NEED=$(du -s /tmp/shadowsocks 2>/dev/null | awk '{print $1}')
+	if ! SPACE_TREE_NEED="$(install_path_size_kb_strict /tmp/shadowsocks)"; then
+		echo_date "无法获取候选安装目录大小（du 读数异常），退出安装！"
+		exit_install 1
+	fi
 	cd /tmp
 	tar -cz -f /tmp/test_size.tar.gz shadowsocks/
-	if [ -f "/tmp/test_size.tar.gz" ];then
-		SPACE_PACK_NEED=$(du -s /tmp/test_size.tar.gz | awk '{print $1}')
+	if [ -s "/tmp/test_size.tar.gz" ];then
+		if ! SPACE_PACK_NEED="$(install_path_size_kb_strict /tmp/test_size.tar.gz)"; then
+			rm -rf /tmp/test_size.tar.gz
+			echo_date "无法获取候选压缩包大小（du 读数异常），退出安装！"
+			exit_install 1
+		fi
 		rm -rf /tmp/test_size.tar.gz
 	else
-		SPACE_PACK_NEED=""
+		SPACE_PACK_NEED="${SPACE_TREE_NEED}"
 	fi
-	[ -n "${SPACE_TREE_NEED}" ] || SPACE_TREE_NEED=0
-	[ -n "${SPACE_PACK_NEED}" ] || SPACE_PACK_NEED=${SPACE_TREE_NEED}
 	case "${JFFS_FS_TYPE}" in
 		ext2|ext3|ext4)
 			SPACE_NEED=${SPACE_TREE_NEED}
