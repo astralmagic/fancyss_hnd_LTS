@@ -1,5 +1,5 @@
 {
-  "generated_at": 1797351699,
+  "generated_at": 1797676840,
   "source": "geotool",
   "site": {
     "ai": {
@@ -30,7 +30,7 @@
       "total": 76
     },
     "cn": {
-      "total": 109767
+      "total": 108065
     },
     "connectivity-check": {
       "total": 28
@@ -54,7 +54,7 @@
       "total": 49
     },
     "gfw": {
-      "total": 6598
+      "total": 6635
     },
     "github": {
       "total": 60
@@ -63,7 +63,7 @@
       "total": 847
     },
     "google-cn": {
-      "total": 112
+      "total": 104
     },
     "max": {
       "total": 89
@@ -133,9 +133,9 @@
       "ipv6": 79
     },
     "cn": {
-      "total": 8926,
-      "ipv4": 6906,
-      "ipv6": 2020
+      "total": 7744,
+      "ipv4": 5728,
+      "ipv6": 2016
     },
     "discord": {
       "total": 11,
@@ -494,9 +494,9 @@
         "google-cn"
       ],
       "ip_assets": [],
-      "site_count": 112,
+      "site_count": 104,
       "ip_count": 0,
-      "total": 112
+      "total": 104
     },
     "apple-cn": {
       "site_assets": [
@@ -515,9 +515,9 @@
         "cn",
         "private"
       ],
-      "site_count": 109767,
-      "ip_count": 8954,
-      "total": 118721
+      "site_count": 108065,
+      "ip_count": 7772,
+      "total": 115837
     },
     "proxy": {
       "site_assets": [
@@ -533,9 +533,9 @@
         "gfw"
       ],
       "ip_assets": [],
-      "site_count": 6598,
+      "site_count": 6635,
       "ip_count": 0,
-      "total": 6598
+      "total": 6635
     }
   }
 }

@@ -3079,6 +3079,9 @@ EOF
 		if grep -q '^domain-set -name shunt_proxy ' "${outfile}" 2>/dev/null; then
 			echo "address /domain-set:shunt_proxy/#6" >> "${outfile}"
 		fi
+		if grep -q '^domain-set -name chnlist_noipset ' "${outfile}" 2>/dev/null; then
+			echo "address /domain-set:chnlist_noipset/-6" >> "${outfile}"
+		fi
 		if [ "${has_node_direct}" = "1" ];then
 			echo "address /domain-set:node_direct/-6" >> "${outfile}"
 		fi
@@ -3376,6 +3379,84 @@ $(tr -d '\r' < "${dnsmasq_conf}" 2>/dev/null | awk -F '=' '/^[ \t]*addn-hosts=/ 
 	mv -f "${tmpfile}" "${outfile}" 2>/dev/null || rm -f "${tmpfile}"
 }
 
+smartdns_write_chnlist_noipset_domains() {
+	local dns_dir="${FSS_DNS_TMP_DIR:-/tmp}"
+	local rules_dir="${FSS_DNS_RULES_DIR:-/koolshare/ss/rules}"
+	local outfile="${1:-${dns_dir}/smartdns_chnlist_noipset.txt}"
+	local shunt_proxy_file="${2:-}"
+	local tmpfile="${outfile}.$$"
+	local rotlist_file=""
+	local tld_regex=""
+
+	: > "${tmpfile}"
+	if [ ! -s "${dns_dir}/chnlist.txt" ]; then
+		mv -f "${tmpfile}" "${outfile}" 2>/dev/null || rm -f "${tmpfile}"
+		return 0
+	fi
+	if [ -s "${rules_dir}/rotlist.txt" ]; then
+		rotlist_file="${rules_dir}/rotlist.txt"
+	elif [ -s "${dns_dir}/rotlist.txt" ]; then
+		rotlist_file="${dns_dir}/rotlist.txt"
+	fi
+
+	# Derive explicit direct subdomains in chnlist (e.g. dl.google.com, fonts.googleapis.com, cn.bing.com)
+	# that have a parent domain in gfwlist/black_list/rotlist/shunt_proxy, excluding any domain that is
+	# explicitly listed in a proxy list or white_list itself.
+	tld_regex=$({
+		[ -s "${dns_dir}/gfwlist.txt" ] && cat "${dns_dir}/gfwlist.txt"
+		[ -s "${dns_dir}/black_list.txt" ] && cat "${dns_dir}/black_list.txt"
+		[ -n "${rotlist_file}" ] && cat "${rotlist_file}"
+		[ -n "${shunt_proxy_file}" ] && [ -s "${shunt_proxy_file}" ] && cat "${shunt_proxy_file}"
+	} | awk 'NF && index($0, ".") == 0 { d = tolower($0); if (d ~ /^[a-z0-9-]+$/ && !(d in seen)) { seen[d] = 1; printf "%s%s", (n++ ? "|" : ""), d } }')
+
+	{
+		echo "__SEC_P__"
+		[ -s "${dns_dir}/gfwlist.txt" ] && cat "${dns_dir}/gfwlist.txt"
+		[ -s "${dns_dir}/black_list.txt" ] && cat "${dns_dir}/black_list.txt"
+		[ -n "${rotlist_file}" ] && cat "${rotlist_file}"
+		[ -n "${shunt_proxy_file}" ] && [ -s "${shunt_proxy_file}" ] && cat "${shunt_proxy_file}"
+		echo "__SEC_W__"
+		[ -s "${dns_dir}/white_list.txt" ] && cat "${dns_dir}/white_list.txt"
+		echo "__SEC_C__"
+		grep '\..*\.' "${dns_dir}/chnlist.txt" 2>/dev/null || true
+		[ -n "${tld_regex}" ] && grep -E "\.(${tld_regex})$" "${dns_dir}/chnlist.txt" 2>/dev/null || true
+	} | tr -d '\r' | awk '
+		$0 == "__SEC_P__" { sec = 1; next }
+		$0 == "__SEC_W__" { sec = 2; next }
+		$0 == "__SEC_C__" { sec = 3; next }
+		{
+			d = tolower($0)
+			sub(/^[ \t]+/, "", d)
+			sub(/[ \t]+$/, "", d)
+			if (d == "" || substr(d, 1, 1) == "#") next
+			if (sec == 1) {
+				p[d] = 1
+				o[d] = 1
+				next
+			}
+			if (sec == 2) {
+				o[d] = 1
+				next
+			}
+			if (sec == 3) {
+				if ((d in seen) || (d in o)) next
+				orig = d
+				pos = index(d, ".")
+				while (pos > 0) {
+					d = substr(d, pos + 1)
+					if (d in p) {
+						seen[orig] = 1
+						print orig
+						break
+					}
+					pos = index(d, ".")
+				}
+			}
+		}
+	' | sort -u > "${tmpfile}"
+	mv -f "${tmpfile}" "${outfile}" 2>/dev/null || rm -f "${tmpfile}"
+}
+
 smartdns_generate_runtime_conf() {
 	local outfile="$1"
 	local mode="$2"
@@ -3438,6 +3519,11 @@ $(fss_airport_special_iter_active_tsv 2>/dev/null)
 		shunt_proxy_file="$(fss_shunt_get_proxy_domain_file 2>/dev/null)"
 	fi
 	[ -n "${shunt_proxy_file}" ] && [ -s "${shunt_proxy_file}" ] && echo "domain-set -name shunt_proxy -file ${shunt_proxy_file}" >> "${outfile}"
+	local noipset_file="${FSS_DNS_TMP_DIR:-/tmp}/smartdns_chnlist_noipset.txt"
+	if type smartdns_write_chnlist_noipset_domains >/dev/null 2>&1; then
+		smartdns_write_chnlist_noipset_domains "${noipset_file}" "${shunt_proxy_file}"
+	fi
+	[ -s "${noipset_file}" ] && echo "domain-set -name chnlist_noipset -file ${noipset_file}" >> "${outfile}"
 
 	[ "${mode}" = "3" ] && echo "conf-file /tmp/whitelist_ip.txt" >> "${outfile}"
 	echo "" >> "${outfile}"
@@ -3455,6 +3541,11 @@ domain-rules /domain-set:gfwlist/ -p #4:gfwlist,#6:gfwlist6 -c none -n gfw
 domain-rules /domain-set:black_list/ -p #4:black_list,#6:black_list6 -c none -n gfw
 domain-rules /domain-set:rotlist/ -p #4:router,#6:router6 -c none -n gfw
 EOF
+	# Explicit direct subdomains whose parent is in a proxy list must override parent proxy
+	# ipset/nameserver inheritance without overriding exact proxy matches.
+	if [ -s "${noipset_file}" ]; then
+		echo "domain-rules /domain-set:chnlist_noipset/ -p #4:chnlist,#6:chnlist6 -c ping,tcp:80,tcp:443 -r first-ping -d yes -n chn" >> "${outfile}"
+	fi
 	# Node direct domains and airport special/DNS groups must appear AFTER proxy lists
 	# and explicitly target ignlist/ignlist6 so overlapping proxy parent domains never
 	# leak proxy ipset or -n gfw inheritance into bootstrap/node resolution (anti-loop).
