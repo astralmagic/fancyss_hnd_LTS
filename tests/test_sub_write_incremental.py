@@ -5,10 +5,13 @@ import base64
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -761,6 +764,610 @@ sub_append_nodes_schema2 "{append_file}" 1
             )
             self.assertNotEqual(res_app_fail.returncode, 0)
             self.assertEqual(db.read_db(), before_fail_db)
+
+    def test_shell_fallback_pure_reorder_preserves_webtest_and_config_ts(self):
+        # P2-3 regression: Shell fallback pure reorder (1,2,3 -> 3,1,2) must update order & catalog_ts
+        # without clearing webtest runtime results or bumping config_ts.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = MockDbusEnv(tmp)
+            side = Path(tmp) / "side.log"
+            side.write_text("", encoding="utf-8")
+            inp = Path(tmp) / "nodes.jsonl"
+            before = Path(tmp) / "before.jsonl"
+            before.write_text("", encoding="utf-8")
+
+            seed = trojan_fixture()
+            write_jsonl(inp, seed)
+            res1 = subprocess.run(
+                ["sh", "-c", build_harness() + f'SUB_STORAGE_SCHEMA=2\nMOCK_SIDE_EFFECTS="{side}"\nsub_write_nodes_schema2 "{inp}"\n'],
+                env=db.env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(db.read_db()["fss_node_order"], "1,2,3")
+
+            # Reorder to 3,1,2 with identical node payloads
+            reordered = [seed[2], seed[0], seed[1]]
+            write_jsonl(inp, reordered)
+            db.reset_ops()
+            side.write_text("", encoding="utf-8")
+            res2 = subprocess.run(
+                ["sh", "-c", build_harness() + f'SUB_STORAGE_SCHEMA=2\nMOCK_SIDE_EFFECTS="{side}"\nsub_write_nodes_schema2 "{inp}"\n'],
+                env=db.env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(db.node_write_keys(), [])
+            self.assertEqual(db.read_db()["fss_node_order"], "3,1,2")
+            side_events = side.read_text(encoding="utf-8").splitlines()
+            self.assertIn("touch_catalog", side_events)
+            self.assertNotIn("clear_runtime", side_events)
+            self.assertNotIn("touch_config", side_events)
+
+
+SKIPD_MAGIC = b"magicv1 "
+
+
+def _recv_exact(conn: socket.socket, size: int) -> bytes:
+    buf = b""
+    while len(buf) < size:
+        chunk = conn.recv(size - len(buf))
+        if not chunk:
+            raise EOFError
+        buf += chunk
+    return buf
+
+
+def _send_frame(conn: socket.socket, body: str) -> None:
+    payload = body.encode("utf-8")
+    conn.sendall(SKIPD_MAGIC + f"{len(payload):07d} ".encode("ascii") + payload)
+
+
+class RecordingSkipdServer:
+    """Mock Unix-socket skipd daemon recording every set/remove by key."""
+
+    def __init__(self, initial: dict[str, str] | None = None):
+        self.data: dict[str, str] = dict(initial or {})
+        self.ops: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
+        self.path = f"/tmp/fss-nt-{uuid.uuid4().hex}.sock"
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(self.path)
+        self.sock.listen()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket):
+        try:
+            while True:
+                header = _recv_exact(conn, 16)
+                size = int(header[8:15])
+                parts = _recv_exact(conn, size).decode("utf-8").rstrip("\n").split(" ", 2)
+                cmd = parts[0]
+                key = parts[1] if len(parts) > 1 else ""
+                val = parts[2] if len(parts) > 2 else ""
+                with self.lock:
+                    if cmd == "get":
+                        resp = f"get {key} {self.data.get(key, 'none')}\n"
+                    elif cmd == "list":
+                        for k in sorted(k for k in self.data if k.startswith(key)):
+                            _send_frame(conn, f"list {k} {self.data[k]}\n")
+                        resp = "__end__\n"
+                    elif cmd == "set":
+                        self.data[key] = val
+                        self.ops.append(("set", key))
+                        resp = f"set {key} {val}\n"
+                    elif cmd == "remove":
+                        self.data.pop(key, None)
+                        self.ops.append(("remove", key))
+                        resp = f"remove {key}\n"
+                    else:
+                        resp = f"{cmd} {key} {val}\n"
+                _send_frame(conn, resp)
+        except (EOFError, ConnectionError, BrokenPipeError):
+            pass
+        finally:
+            conn.close()
+
+    def reset_ops(self):
+        with self.lock:
+            self.ops.clear()
+
+    def node_sets(self) -> list[str]:
+        with self.lock:
+            return [k for op, k in self.ops if op == "set" and re.fullmatch(r"fss_node_[0-9]+", k)]
+
+    def node_removes(self) -> list[str]:
+        with self.lock:
+            return [k for op, k in self.ops if op == "remove" and re.fullmatch(r"fss_node_[0-9]+", k)]
+
+    def meta_ops(self) -> list[tuple[str, str]]:
+        with self.lock:
+            return [(op, k) for op, k in self.ops if not re.fullmatch(r"fss_node_[0-9]+", k)]
+
+    def close(self):
+        self.sock.close()
+        Path(self.path).unlink(missing_ok=True)
+
+
+def pick_native_node_tool() -> Path | None:
+    env_bin = os.environ.get("FSS_TEST_NODE_TOOL")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    default_linux = ROOT / "binaries/node-tool/node-tool-v0.1.17-linux-x86_64"
+    if default_linux.is_file() and os.access(default_linux, os.X_OK):
+        try:
+            r = subprocess.run([str(default_linux), "version"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                return default_linux
+        except OSError:
+            pass
+    return None
+
+
+class NativeNodeToolIncrementalWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.node_tool = pick_native_node_tool()
+        if not self.node_tool:
+            self.skipTest("native runnable node-tool v0.1.17 binary not available on this host")
+
+    def _run_nt(self, srv: RecordingSkipdServer, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.node_tool), *args, "--socket", srv.path],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    def _trojan_docs(self, port2: str = "443", shuffle: bool = False, extra_runtime: bool = False) -> list[dict]:
+        base = [
+            {
+                "name": "Trojan-HK-01",
+                "type": "5",
+                "mode": "2",
+                "server": "hk1.example.com",
+                "port": "443",
+                "password": "secret-pass-1",
+                "sni": "hk1.example.com",
+                "group": "AirportA_aaaa",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "1",
+            },
+            {
+                "name": "Trojan-JP-02",
+                "type": "5",
+                "mode": "2",
+                "server": "jp2.example.com",
+                "port": port2,
+                "password": "secret-pass-2",
+                "sni": "jp2.example.com",
+                "group": "AirportA_aaaa",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "1",
+            },
+            {
+                "name": "Trojan-SG-03",
+                "type": "5",
+                "mode": "2",
+                "server": "sg3.example.com",
+                "port": "443",
+                "password": "secret-pass-3",
+                "sni": "sg3.example.com",
+                "group": "AirportA_aaaa",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "1",
+            },
+        ]
+        if extra_runtime:
+            for item in base:
+                item["latency"] = "33ms"
+                item["ping"] = "18"
+                item["server_ip"] = "203.0.113.9"
+        if shuffle:
+            base = [{k: item[k] for k in reversed(list(item.keys()))} for item in base]
+        return base
+
+    def _assert_incremental_cycle(self, cmd_kind: str):
+        srv = RecordingSkipdServer({"fss_data_schema": "2"})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "nodes.jsonl"
+            plan = Path(tmp) / "plan.tsv"
+
+            def invoke(docs: list[dict]):
+                write_jsonl(inp, docs)
+                if cmd_kind == "sync-source":
+                    args = ["sync-source", "--source-tag", "aaaa", "--input", str(inp), "--reuse-ids", "--plan-output", str(plan), "--plan-format", "shell"]
+                else:
+                    args = ["json2node", "--input", str(inp), "--mode", "replace", "--reuse-ids", "--plan-output", str(plan), "--plan-format", "shell"]
+                res = self._run_nt(srv, args)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                return res
+
+            # Round 1: initial import of 3 Trojan nodes
+            invoke(self._trojan_docs())
+            self.assertEqual(srv.node_sets(), ["fss_node_1", "fss_node_2", "fss_node_3"])
+            self.assertEqual(srv.data["fss_node_order"], "1,2,3")
+            n1_r1 = b64_decode_json(srv.data["fss_node_1"])
+            n2_r1 = b64_decode_json(srv.data["fss_node_2"])
+            n3_r1 = b64_decode_json(srv.data["fss_node_3"])
+            ts_cfg_r1 = srv.data["fss_node_config_ts"]
+            ts_cat_r1 = srv.data["fss_node_catalog_ts"]
+            self.assertEqual((n1_r1["_rev"], n2_r1["_rev"], n3_r1["_rev"]), (1, 1, 1))
+
+            # Round 2: identical replay with shuffled keys & runtime fields -> ZERO writes anywhere!
+            srv.reset_ops()
+            invoke(self._trojan_docs(shuffle=True, extra_runtime=True))
+            self.assertEqual(srv.node_sets(), [], f"{cmd_kind} rewrote unchanged nodes: {srv.ops}")
+            self.assertEqual(srv.node_removes(), [])
+            self.assertEqual(srv.meta_ops(), [], f"{cmd_kind} wrote unchanged metadata: {srv.meta_ops()}")
+            self.assertEqual(srv.data["fss_node_config_ts"], ts_cfg_r1)
+            self.assertEqual(srv.data["fss_node_catalog_ts"], ts_cat_r1)
+            self.assertEqual(b64_decode_json(srv.data["fss_node_1"])["_rev"], 1)
+            self.assertEqual(b64_decode_json(srv.data["fss_node_2"])["_rev"], 1)
+            self.assertEqual(b64_decode_json(srv.data["fss_node_3"])["_rev"], 1)
+
+            # Round 3: pure reorder (3,1,2) -> ZERO node writes, updates order + catalog_ts, keeps config_ts!
+            srv.reset_ops()
+            docs_reordered = self._trojan_docs()
+            invoke([docs_reordered[2], docs_reordered[0], docs_reordered[1]])
+            self.assertEqual(srv.node_sets(), [])
+            self.assertEqual(srv.node_removes(), [])
+            self.assertEqual(srv.data["fss_node_order"], "3,1,2")
+            self.assertEqual(srv.data["fss_node_config_ts"], ts_cfg_r1)
+            self.assertEqual([k for _, k in srv.meta_ops()], ["fss_node_order", "fss_node_catalog_ts"])
+
+            # Round 4: restore order + edit ONLY node 2 port -> ONLY 1 node write (fss_node_2), _rev 1->2, _created_at preserved!
+            srv.reset_ops()
+            invoke(self._trojan_docs(port2="8443"))
+            self.assertEqual(srv.node_sets(), ["fss_node_2"])
+            self.assertEqual(srv.node_removes(), [])
+            n1_r4 = b64_decode_json(srv.data["fss_node_1"])
+            n2_r4 = b64_decode_json(srv.data["fss_node_2"])
+            n3_r4 = b64_decode_json(srv.data["fss_node_3"])
+            self.assertEqual(n1_r4["_rev"], 1)
+            self.assertEqual(n2_r4["_rev"], 2)
+            self.assertEqual(n2_r4["_created_at"], n2_r1["_created_at"])
+            self.assertEqual(n2_r4["port"], "8443")
+            self.assertEqual(n3_r4["_rev"], 1)
+            self.assertIn(("set", "fss_node_config_ts"), srv.meta_ops())
+
+            # Round 5: delete node 3 & add node 4 -> ONLY fss_node_3 removed and fss_node_4 written!
+            srv.reset_ops()
+            docs_add_del = self._trojan_docs(port2="8443")[:2]
+            node4 = dict(docs_add_del[0], name="Trojan-US-04", server="us4.example.com")
+            docs_add_del.append(node4)
+            invoke(docs_add_del)
+            self.assertEqual(srv.node_removes(), ["fss_node_3"])
+            self.assertEqual(srv.node_sets(), ["fss_node_4"])
+
+    def test_sync_source_incremental_zero_and_single_writes(self):
+        self._assert_incremental_cycle("sync-source")
+
+    def test_json2node_replace_incremental_zero_and_single_writes(self):
+        self._assert_incremental_cycle("json2node")
+
+    def test_multi_subscription_same_name_isolation_and_shell_wrapper_preserves_webtest_on_noop(self):
+        srv = RecordingSkipdServer({"fss_data_schema": "2"})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "multi.jsonl"
+            plan = Path(tmp) / "plan.tsv"
+            sub_a = {
+                "name": "HK-01",
+                "type": "5",
+                "mode": "2",
+                "server": "a.example.com",
+                "port": "443",
+                "password": "pass-a",
+                "group": "SubA_1111",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "1",
+            }
+            sub_b = {
+                "name": "HK-01",
+                "type": "5",
+                "mode": "2",
+                "server": "b.example.com",
+                "port": "443",
+                "password": "pass-b",
+                "group": "SubB_2222",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "2",
+            }
+            write_jsonl(inp, [sub_a, sub_b])
+            res = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "replace", "--reuse-ids", "--plan-output", str(plan), "--plan-format", "shell"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(srv.data["fss_node_order"], "1,2")
+
+            # Sync ONLY SubB with password change -> SubA (id 1) untouched, only SubB (id 2) written!
+            srv.reset_ops()
+            write_jsonl(inp, [dict(sub_b, password="pass-b-new")])
+            res2 = self._run_nt(srv, ["sync-source", "--source-tag", "2222", "--input", str(inp), "--reuse-ids", "--plan-output", str(plan), "--plan-format", "shell"])
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(srv.node_sets(), ["fss_node_2"])
+            self.assertEqual(b64_decode_json(srv.data["fss_node_1"])["password"], "pass-a")
+            self.assertEqual(b64_decode_json(srv.data["fss_node_2"])["password"], "pass-b-new")
+
+            # Verify Shell wrapper sub_write_nodes_schema2 preserves webtest results when plan reports 0 data changes
+            side = Path(tmp) / "side.log"
+            side.write_text("", encoding="utf-8")
+            noop_plan = Path(tmp) / "noop.plan"
+            noop_plan.write_text("summary\t0\t0\t0\t0\t2\t0\n", encoding="utf-8")
+            changed_plan = Path(tmp) / "changed.plan"
+            changed_plan.write_text("summary\t0\t1\t0\t0\t2\t0\n", encoding="utf-8")
+            helper = extract_shell_fn("fancyss/scripts/ss_node_subscribe.sh", "sub_node_tool_plan_has_data_change")
+            chk = subprocess.run(
+                [
+                    "sh", "-e", "-c",
+                    helper + f"""
+! sub_node_tool_plan_has_data_change "{noop_plan}"
+sub_node_tool_plan_has_data_change "{changed_plan}"
+""",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_append_same_name_different_server_preserves_both_subscribe_and_manual_nodes(self):
+        # P1-1 regression: appending two same-name different-server nodes without _profile_id
+        # must keep both records instead of overwriting the first node in the same batch.
+        for kind, source, extra in (
+            ("subscribe", "subscribe", {"group": "AirportA_aaaa"}),
+            ("manual", "user", {}),
+        ):
+            with self.subTest(kind=kind):
+                srv = RecordingSkipdServer({"fss_data_schema": "2"})
+                self.addCleanup(srv.close)
+                with tempfile.TemporaryDirectory() as tmp:
+                    inp = Path(tmp) / "dup.jsonl"
+                    docs = [
+                        {
+                            "name": "Same-Name-Node",
+                            "type": "5",
+                            "mode": "2",
+                            "server": "s1.example.com",
+                            "port": "443",
+                            "password": "p1",
+                            "_b64_mode": "raw",
+                            "_source": source,
+                            **extra,
+                        },
+                        {
+                            "name": "Same-Name-Node",
+                            "type": "5",
+                            "mode": "2",
+                            "server": "s2.example.com",
+                            "port": "443",
+                            "password": "p2",
+                            "_b64_mode": "raw",
+                            "_source": source,
+                            **extra,
+                        },
+                    ]
+                    write_jsonl(inp, docs)
+                    res = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "append", "--reuse-ids"])
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    ids = srv.data["fss_node_order"].split(",")
+                    self.assertEqual(len(ids), 2, f"{kind} lost a same-name node: order={ids}")
+                    self.assertEqual(len(set(ids)), 2)
+                    servers = {b64_decode_json(srv.data[f"fss_node_{i}"])["server"] for i in ids}
+                    self.assertEqual(servers, {"s1.example.com", "s2.example.com"})
+
+    def test_sync_source_cannot_clobber_other_source_id_or_duplicate_order(self):
+        # P1-2 regression: syncing source A with an incoming node carrying _id=2 (owned by source B)
+        # must preserve source B's fss_node_2 and produce globally unique IDs in fss_node_order.
+        srv = RecordingSkipdServer({"fss_data_schema": "2"})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "nodes.jsonl"
+            node_a = {
+                "name": "A-1",
+                "type": "5",
+                "mode": "2",
+                "server": "a1.example.com",
+                "port": "443",
+                "password": "pa1",
+                "group": "SubA_1111",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "1",
+            }
+            node_b = {
+                "name": "B-1",
+                "type": "5",
+                "mode": "2",
+                "server": "b1.example.com",
+                "port": "443",
+                "password": "pb1",
+                "group": "SubB_2222",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "2",
+            }
+            write_jsonl(inp, [node_a, node_b])
+            res1 = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "replace", "--reuse-ids"])
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(srv.data["fss_node_order"], "1,2")
+
+            # Sync source A with existing A-1 + new A-2 falsely carrying _id="2"
+            srv.reset_ops()
+            node_a2_spoof = dict(node_a, _id="2", name="A-2", server="a2.example.com", password="pa2")
+            write_jsonl(inp, [node_a, node_a2_spoof])
+            res2 = self._run_nt(srv, ["sync-source", "--source-tag", "1111", "--input", str(inp), "--reuse-ids"])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            ids = srv.data["fss_node_order"].split(",")
+            self.assertEqual(len(ids), 3)
+            self.assertEqual(len(set(ids)), 3, f"duplicate IDs in fss_node_order: {ids}")
+            # Source B's node 2 MUST remain completely untouched!
+            self.assertEqual(b64_decode_json(srv.data["fss_node_2"])["server"], "b1.example.com")
+            self.assertNotIn("fss_node_2", srv.node_sets())
+            self.assertEqual(srv.node_sets(), ["fss_node_3"])
+            self.assertEqual(b64_decode_json(srv.data["fss_node_3"])["server"], "a2.example.com")
+
+    def test_same_name_port_edit_preserves_id_and_current_node_across_sync_and_replace(self):
+        # P1-1 regression: editing port of one of two same-name nodes in a subscription must keep
+        # its ID (order 1,2,3) and current/failover selection instead of deleting & reallocating ID 4.
+        for cmd_kind in ("sync-source", "replace"):
+            with self.subTest(cmd_kind=cmd_kind), tempfile.TemporaryDirectory() as tmp:
+                srv = RecordingSkipdServer({"fss_data_schema": "2"})
+                self.addCleanup(srv.close)
+                inp = Path(tmp) / "nodes.jsonl"
+                n1 = {
+                    "name": "Node-1",
+                    "type": "5",
+                    "mode": "2",
+                    "server": "s1.example.com",
+                    "port": "443",
+                    "password": "p1",
+                    "group": "SubA_1111",
+                    "_b64_mode": "raw",
+                    "_source": "subscribe",
+                    "_profile_id": "1",
+                }
+                n2 = {
+                    "name": "SameName",
+                    "type": "5",
+                    "mode": "2",
+                    "server": "s2.example.com",
+                    "port": "443",
+                    "password": "p2",
+                    "group": "SubA_1111",
+                    "_b64_mode": "raw",
+                    "_source": "subscribe",
+                    "_profile_id": "1",
+                }
+                n3 = {
+                    "name": "SameName",
+                    "type": "5",
+                    "mode": "2",
+                    "server": "s3.example.com",
+                    "port": "443",
+                    "password": "p3",
+                    "group": "SubA_1111",
+                    "_b64_mode": "raw",
+                    "_source": "subscribe",
+                    "_profile_id": "1",
+                }
+                write_jsonl(inp, [n1, n2, n3])
+                res1 = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "replace", "--reuse-ids"])
+                self.assertEqual(res1.returncode, 0, res1.stderr)
+                self.assertEqual(srv.data["fss_node_order"], "1,2,3")
+                # Select node 2 as current and node 3 as failover backup
+                srv.data["fss_node_current"] = "2"
+                srv.data["ssconf_basic_node"] = "2"
+                srv.data["fss_node_current_identity"] = b64_decode_json(srv.data["fss_node_2"])["_identity"]
+                srv.data["fss_node_failover_backup"] = "3"
+                srv.data["ss_failover_s4_3"] = "3"
+                srv.data["fss_node_failover_identity"] = b64_decode_json(srv.data["fss_node_3"])["_identity"]
+
+                # Edit ONLY node 2's port without _id fields
+                srv.reset_ops()
+                n2_edited = dict(n2, port="8443")
+                write_jsonl(inp, [n1, n2_edited, n3])
+                args = (
+                    ["sync-source", "--source-tag", "1111", "--input", str(inp), "--reuse-ids"]
+                    if cmd_kind == "sync-source"
+                    else ["json2node", "--input", str(inp), "--mode", "replace", "--reuse-ids"]
+                )
+                res2 = self._run_nt(srv, args)
+                self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+                self.assertEqual(srv.data["fss_node_order"], "1,2,3")
+                self.assertEqual(srv.data["fss_node_current"], "2")
+                self.assertEqual(srv.data["ssconf_basic_node"], "2")
+                self.assertEqual(srv.data["fss_node_failover_backup"], "3")
+                self.assertEqual(srv.node_sets(), ["fss_node_2"])
+                self.assertEqual(srv.node_removes(), [])
+                n2_after = b64_decode_json(srv.data["fss_node_2"])
+                self.assertEqual(n2_after["port"], "8443")
+                self.assertEqual(n2_after["_rev"], 2)
+
+    def test_append_mode_cannot_clobber_other_source_id(self):
+        # P1-2 regression: json2node --mode append --reuse-ids with an incoming _id owned by
+        # another subscription (or different source) must NOT overwrite that node.
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = RecordingSkipdServer({"fss_data_schema": "2"})
+            self.addCleanup(srv.close)
+            inp = Path(tmp) / "nodes.jsonl"
+            node_a = {
+                "name": "A-1",
+                "type": "5",
+                "mode": "2",
+                "server": "a1.example.com",
+                "port": "443",
+                "password": "pa1",
+                "group": "SubA_1111",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "1",
+            }
+            node_b = {
+                "name": "B-1",
+                "type": "5",
+                "mode": "2",
+                "server": "b1.example.com",
+                "port": "443",
+                "password": "pb1",
+                "group": "SubB_2222",
+                "_b64_mode": "raw",
+                "_source": "subscribe",
+                "_profile_id": "2",
+            }
+            write_jsonl(inp, [node_a, node_b])
+            res1 = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "replace", "--reuse-ids"])
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(srv.data["fss_node_order"], "1,2")
+
+            # Append a SubA node carrying _id="2" (which belongs to SubB)
+            srv.reset_ops()
+            node_a2_spoof = dict(node_a, _id="2", name="A-2", server="a2.example.com", password="pa2")
+            write_jsonl(inp, [node_a2_spoof])
+            res2 = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "append", "--reuse-ids"])
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertEqual(srv.data["fss_node_order"], "1,2,3")
+            self.assertEqual(b64_decode_json(srv.data["fss_node_2"])["server"], "b1.example.com")
+            self.assertNotIn("fss_node_2", srv.node_sets())
+            self.assertEqual(srv.node_sets(), ["fss_node_3"])
+            self.assertEqual(b64_decode_json(srv.data["fss_node_3"])["server"], "a2.example.com")
+
+            # Also test manual user node carrying _id="2" (owned by SubB)
+            srv.reset_ops()
+            user_spoof = {
+                "_id": "2",
+                "name": "Manual-1",
+                "type": "5",
+                "mode": "2",
+                "server": "m1.example.com",
+                "port": "443",
+                "password": "pm1",
+                "_b64_mode": "raw",
+                "_source": "user",
+            }
+            write_jsonl(inp, [user_spoof])
+            res3 = self._run_nt(srv, ["json2node", "--input", str(inp), "--mode", "append", "--reuse-ids"])
+            self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+            self.assertEqual(srv.data["fss_node_order"], "1,2,3,4")
+            self.assertEqual(b64_decode_json(srv.data["fss_node_2"])["server"], "b1.example.com")
+            self.assertNotIn("fss_node_2", srv.node_sets())
+            self.assertEqual(b64_decode_json(srv.data["fss_node_4"])["server"], "m1.example.com")
 
 
 if __name__ == "__main__":

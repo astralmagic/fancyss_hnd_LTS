@@ -33,7 +33,7 @@ jobs:
             /binaries/chinadns-ng/
             /fancyss/bin-*/chinadns-ng
             /binaries/sub-tool/sub-tool-v0.1.22-linux-x86_64
-            /binaries/node-tool/node-tool-v0.1.16-linux-x86_64
+            /binaries/node-tool/node-tool-v0.1.17-linux-x86_64
             /binaries/tuic-client/get_latest.sh
             /binaries/tuic-client/latest.txt
             /binaries/smartdns/get_smartdns.sh

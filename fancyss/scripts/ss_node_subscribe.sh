@@ -5288,17 +5288,38 @@ sub_schema2_fallback(){
 	SUB_SCHEMA2_REFS_COMMITTED=1
 	fss_set_storage_schema_cache 2 >/dev/null 2>&1 || true
 	if [ -s "$txn/changes" ];then
+		local node_data_changed=0
 		SUB_SCHEMA2_LAST_TOUCHED=1
 		while IFS='	' read -r key rest
 		do
-			case "$key" in fss_node_[0-9]*) fss_clear_webtest_cache_node "${key#fss_node_}" ;; esac
+			case "$key" in
+			fss_node_[0-9]*)
+				node_data_changed=1
+				fss_clear_webtest_cache_node "${key#fss_node_}"
+				;;
+			esac
 		done < "$txn/changes"
-		fss_clear_webtest_runtime_results
 		fss_touch_node_catalog_ts >/dev/null 2>&1
-		fss_touch_node_config_ts >/dev/null 2>&1
+		if [ "${node_data_changed}" = "1" ];then
+			fss_clear_webtest_runtime_results
+			fss_touch_node_config_ts >/dev/null 2>&1
+		fi
 	fi
 	rm -rf "$txn"
 	return 0
+}
+
+sub_node_tool_plan_has_data_change(){
+	local plan_file="$1"
+	local added=0 updated=0 removed=0
+	[ -n "${plan_file}" ] && [ -f "${plan_file}" ] || return 0
+	IFS="$(printf '\t')" read -r _tag added updated removed _rest <<-EOF
+	$(awk -F '\t' '$1 == "summary" { print; exit }' "${plan_file}" 2>/dev/null)
+	EOF
+	case "${added}${updated}${removed}" in
+	''|*[!0-9]*) return 0 ;;
+	esac
+	[ "$((added + updated + removed))" -gt 0 ]
 }
 
 sub_write_nodes_schema2(){
@@ -5329,8 +5350,12 @@ sub_write_nodes_schema2(){
 			fi
 			[ -f "${plan_tmp}" ] && SUB_NODE_TOOL_PLAN_FILE_CURRENT="${plan_tmp}"
 			SUB_SCHEMA2_LAST_TOUCHED=1
-			fss_mark_native_schema2_storage >/dev/null 2>&1 || true
-			fss_clear_webtest_runtime_results
+			if [ "$(dbus get fss_data_schema 2>/dev/null)" != "2" ];then
+				fss_mark_native_schema2_storage >/dev/null 2>&1 || true
+			fi
+			if sub_node_tool_plan_has_data_change "${plan_tmp}";then
+				fss_clear_webtest_runtime_results
+			fi
 			return 0
 		fi
 		rm -f "${plan_tmp}" "${normalized_tmp}" >/dev/null 2>&1
@@ -5388,8 +5413,12 @@ sub_append_nodes_schema2(){
 				fi
 				[ -f "${plan_tmp}" ] && SUB_NODE_TOOL_PLAN_FILE_CURRENT="${plan_tmp}"
 				SUB_SCHEMA2_LAST_TOUCHED=1
-				fss_mark_native_schema2_storage >/dev/null 2>&1 || true
-				fss_clear_webtest_runtime_results
+				if [ "$(dbus get fss_data_schema 2>/dev/null)" != "2" ];then
+					fss_mark_native_schema2_storage >/dev/null 2>&1 || true
+				fi
+				if sub_node_tool_plan_has_data_change "${plan_tmp}";then
+					fss_clear_webtest_runtime_results
+				fi
 				return 0
 			fi
 		else
@@ -5401,8 +5430,12 @@ sub_append_nodes_schema2(){
 				fi
 				[ -f "${plan_tmp}" ] && SUB_NODE_TOOL_PLAN_FILE_CURRENT="${plan_tmp}"
 				SUB_SCHEMA2_LAST_TOUCHED=1
-				fss_mark_native_schema2_storage >/dev/null 2>&1 || true
-				fss_clear_webtest_runtime_results
+				if [ "$(dbus get fss_data_schema 2>/dev/null)" != "2" ];then
+					fss_mark_native_schema2_storage >/dev/null 2>&1 || true
+				fi
+				if sub_node_tool_plan_has_data_change "${plan_tmp}";then
+					fss_clear_webtest_runtime_results
+				fi
 				return 0
 			fi
 		fi
@@ -5434,8 +5467,12 @@ sub_sync_single_source_schema2(){
 			rm -f "${normalized_tmp}" >/dev/null 2>&1
 		fi
 		[ -f "${plan_tmp}" ] && SUB_NODE_TOOL_PLAN_FILE_CURRENT="${plan_tmp}"
-		fss_mark_native_schema2_storage >/dev/null 2>&1 || true
-		sub_refresh_node_state
+		if [ "$(dbus get fss_data_schema 2>/dev/null)" != "2" ];then
+			fss_mark_native_schema2_storage >/dev/null 2>&1 || true
+		fi
+		if sub_node_tool_plan_has_data_change "${plan_tmp}";then
+			sub_refresh_node_state
+		fi
 		return 0
 	fi
 	rm -f "${normalized_tmp}" "${plan_tmp}" >/dev/null 2>&1
@@ -5486,8 +5523,12 @@ sub_restore_active_nodes_after_rewrite(){
 		restore_current="$(awk -F '\t' '$1 == "current" {print $4; exit}' "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" 2>/dev/null)"
 		restore_failover="$(awk -F '\t' '$1 == "failover" {print $4; exit}' "${SUB_NODE_TOOL_PLAN_FILE_CURRENT}" 2>/dev/null)"
 		[ -z "${restore_current}" ] && restore_current="$(sub_list_node_ids | sed -n '1p')"
-		fss_set_current_node_id "${restore_current}"
-		fss_set_failover_node_id "${restore_failover}"
+		if [ "${restore_current}" != "$(dbus get fss_node_current 2>/dev/null)" ] || [ "${restore_current}" != "$(dbus get ssconf_basic_node 2>/dev/null)" ];then
+			fss_set_current_node_id "${restore_current}"
+		fi
+		if [ "${restore_failover}" != "$(dbus get fss_node_failover_backup 2>/dev/null)" ] || [ "${restore_failover}" != "$(dbus get ss_failover_s4_3 2>/dev/null)" ];then
+			fss_set_failover_node_id "${restore_failover}"
+		fi
 		return 0
 	fi
 
