@@ -1068,8 +1068,10 @@ detect_running_status(){
 			PID2=$(cat ${PIDFILE})
 			if [ "$i" -lt 1 ]; then
 				echo_date "$1进程启动失败！请检查你的配置！"
+				[ "${FSS_DETECT_RETURN_ONLY:-0}" = "1" ] && return 1
 				#return 1
 				close_in_five flag
+				return 1
 			fi
 		done
 		echo_date "$1启动成功！pid：${PID2}"
@@ -1080,8 +1082,10 @@ detect_running_status(){
 			PID1=$(pidof ${BINNAME})
 			if [ "$i" -lt 1 ]; then
 				echo_date "$1进程启动失败，请检查你的配置！"
+				[ "${FSS_DETECT_RETURN_ONLY:-0}" = "1" ] && return 1
 				#return 1
 				close_in_five flag
+				return 1
 			fi
 		done
 		echo_date "$1启动成功，pid：${PID1}"
@@ -1104,8 +1108,10 @@ detect_running_status2(){
 		DPID=$(ps -w | grep "${BINNAME}" | grep -v "grep" | grep "${KEY}" | awk '{print $1}')
 		if [ "$i" -lt 1 ]; then
 			echo_date "$1进程启动失败，请检查你的配置！"
+			[ "${FSS_DETECT_RETURN_ONLY:-0}" = "1" ] && return 1
 			#return 1
 			close_in_five flag
+			return 1
 		fi
 	done
 	if [ -z "${SLIENT}" ];then
@@ -1115,21 +1121,52 @@ detect_running_status2(){
 
 fss_listening_socket_inodes() {
 	local port="$1"
+	local proto_filter="${2:-any}"
+	local bind_addr="${3:-}"
 	local port_hex=""
 	local proc_root="${FSS_PROC_ROOT:-/proc}"
+	local protos="tcp tcp6 udp udp6"
 	local proto=""
 	local net_file=""
 	printf '%s' "${port}" | grep -Eq '^[0-9]+$' || return 1
 	[ "${port}" -gt 0 ] && [ "${port}" -le 65535 ] || return 1
+	case "${proto_filter}" in
+	tcp) protos="tcp tcp6" ;;
+	udp) protos="udp udp6" ;;
+	any|"") protos="tcp tcp6 udp udp6" ;;
+	*) return 1 ;;
+	esac
+	bind_addr="${bind_addr#\[}"
+	bind_addr="${bind_addr%\]}"
 	port_hex="$(printf '%04X' "${port}")"
-	for proto in tcp tcp6 udp udp6
+	for proto in ${protos}
 	do
 		net_file="${proc_root}/net/${proto}"
 		[ -r "${net_file}" ] || continue
-		awk -v port_hex="${port_hex}" -v proto="${proto}" '
+		awk -v port_hex="${port_hex}" -v proto="${proto}" -v bind_addr="${bind_addr}" '
+			function addr_matches(ip_hex, want, is6) {
+				if (want == "") return 1
+				ip_hex = toupper(ip_hex)
+				if (want == "127.0.0.1") {
+					if (!is6) return (ip_hex == "0100007F" || ip_hex == "7F000001")
+					return (ip_hex == "0000000000000000FFFF00000100007F" || ip_hex == "00000000000000000000FFFF7F000001")
+				}
+				if (want == "::1") {
+					return (is6 && (ip_hex == "00000000000000000000000001000000" || ip_hex == "00000000000000000000000000000001"))
+				}
+				if (want == "::") {
+					return (is6 && ip_hex == "00000000000000000000000000000000")
+				}
+				if (want == "0.0.0.0") {
+					return (!is6 && ip_hex == "00000000")
+				}
+				return 1
+			}
 			FNR > 1 {
 				split($2, local_addr, ":")
 				if (toupper(local_addr[2]) != port_hex) next
+				is6 = (proto ~ /6$/) ? 1 : 0
+				if (!addr_matches(local_addr[1], bind_addr, is6)) next
 				if (proto ~ /^tcp/) {
 					if ($4 != "0A") next
 				} else {
@@ -1140,6 +1177,100 @@ fss_listening_socket_inodes() {
 			}
 		' "${net_file}" 2>/dev/null
 	done | awk '!seen[$0]++'
+}
+
+fss_port_listened_by_bins_proto() {
+	local port="$1"
+	local proto="${2:-any}"
+	local bind_addr="${3:-}"
+	shift 3
+	local bins="$*"
+	local bin=""
+	local pid=""
+	local fd=""
+	local link=""
+	local inode=""
+	local inodes=""
+	[ -n "${port}" ] && [ -n "${bins}" ] || return 1
+
+	case "${proto}" in
+	both|tcp+udp|udp+tcp)
+		fss_port_listened_by_bins_proto "${port}" tcp "${bind_addr}" "$@" || return 1
+		fss_port_listened_by_bins_proto "${port}" udp "${bind_addr}" "$@" || return 1
+		return 0
+		;;
+	any|tcp|udp)
+		;;
+	*)
+		return 1
+		;;
+	esac
+
+	bind_addr="${bind_addr#\[}"
+	bind_addr="${bind_addr%\]}"
+
+	if netstat -nlp 2>/dev/null | awk -v port="${port}" -v proto="${proto}" -v bind_addr="${bind_addr}" -v bins="${bins}" '
+		BEGIN {
+			count = split(bins, wanted, " ")
+			for (i = 1; i <= count; i++) names[wanted[i]] = 1
+		}
+		function host_matches(host, want, sock_proto) {
+			if (want == "") return 1
+			gsub(/^\[|\]$/, "", host)
+			host = tolower(host)
+			want = tolower(want)
+			if (want == "127.0.0.1") return (host == "127.0.0.1" || host == "::ffff:127.0.0.1")
+			if (want == "::1") return (host == "::1")
+			if (want == "::") return (host == "::" || (sock_proto ~ /6$/ && (host == "*" || host == "")))
+			if (want == "0.0.0.0") return (host == "0.0.0.0" || (sock_proto !~ /6$/ && host == "*"))
+			return (host == want)
+		}
+		/^(tcp|udp)/ {
+			if (proto == "tcp" && $1 !~ /^tcp/) next
+			if (proto == "udp" && $1 !~ /^udp/) next
+			addr = $4
+			idx = match(addr, /:[^:]+$/)
+			if (idx <= 0) next
+			p = substr(addr, idx + 1)
+			if (p != port) next
+			host = substr(addr, 1, idx - 1)
+			if (!host_matches(host, bind_addr, $1)) next
+			if ($1 ~ /^tcp/ && $6 != "LISTEN") next
+			if ($1 ~ /^udp/ && $5 !~ /:\*$/) next
+			if ($NF !~ /^[0-9]+\//) next
+			name = $NF
+			sub(/^.*\//, "", name)
+			if (name in names) found = 1
+		}
+		END { exit(found ? 0 : 1) }
+	'; then
+		return 0
+	fi
+
+	inodes="$(fss_listening_socket_inodes "${port}" "${proto}" "${bind_addr}" | tr '\n' ' ')"
+	[ -n "${inodes}" ] || return 1
+	for bin in "$@"
+	do
+		for pid in $(pidof "${bin}" 2>/dev/null)
+		do
+			[ -d "${FSS_PROC_ROOT:-/proc}/${pid}/fd" ] || continue
+			for fd in "${FSS_PROC_ROOT:-/proc}/${pid}/fd/"*
+			do
+				[ -e "${fd}" ] || [ -L "${fd}" ] || continue
+				link="$(readlink "${fd}" 2>/dev/null)" || continue
+				case "${link}" in
+				socket:\[*\])
+					inode="${link#socket:\[}"
+					inode="${inode%\]}"
+					case " ${inodes} " in
+					*" ${inode} "*) return 0 ;;
+					esac
+					;;
+				esac
+			done
+		done
+	done
+	return 1
 }
 
 fss_port_listened_by_bins() {
@@ -1331,18 +1462,21 @@ fss_socks5_open_bin() {
 }
 
 detect_running_status3(){
-	# detect process by listening port and owning process
+	# detect process by listening port, protocol, bind address, and owning process
 	local BINNAME=$1
 	local PORT=$2
 	local VERBOSE=$3
 	local FORCE=$4
+	local PROTO="${5:-any}"
+	local BIND_ADDR="${6:-}"
+	local ON_FAIL="${7:-}"
 	[ "${ss_basic_noruncheck}" == "1" -a -z "${FORCE}" ] && return
 	local i=50
 	local RET=""
 	local listen_port=""
 	local old_ifs=""
- 	until [ -n "${RET}" ]; do
- 		# wait for 0.1s
+	until [ -n "${RET}" ]; do
+		# wait for 0.1s
 		usleep 100000
 		i=$(($i - 1))
 		old_ifs="${IFS}"
@@ -1350,17 +1484,32 @@ detect_running_status3(){
 		for listen_port in ${PORT}
 		do
 			IFS="${old_ifs}"
-			if fss_port_listened_by_bins "${listen_port}" "${BINNAME}"; then
-				RET="${BINNAME}"
-				break
+			if [ -n "${BIND_ADDR}" ] || [ "${PROTO}" != "any" ]; then
+				if fss_port_listened_by_bins_proto "${listen_port}" "${PROTO}" "${BIND_ADDR}" "${BINNAME}"; then
+					RET="${BINNAME}"
+					break
+				fi
+			else
+				if fss_port_listened_by_bins "${listen_port}" "${BINNAME}"; then
+					RET="${BINNAME}"
+					break
+				fi
 			fi
 			IFS='|'
 		done
 		IFS="${old_ifs}"
 		if [ "$i" -lt 1 ]; then
-			echo_date "$1进程启动失败，请检查你的配置！"
+			if [ -n "${BIND_ADDR}" ] || [ "${PROTO}" != "any" ]; then
+				echo_date "$1进程启动失败（${BIND_ADDR:-*}:${PORT} ${PROTO}），请检查你的配置！"
+			else
+				echo_date "$1进程启动失败，请检查你的配置！"
+			fi
+			if [ "${ON_FAIL}" = "return" ] || [ "${FSS_DETECT_RETURN_ONLY:-0}" = "1" ]; then
+				return 1
+			fi
 			#return 1
 			close_in_five flag
+			return 1
 		fi
 	done
 	if [ "${VERBOSE}" == "1" ];then

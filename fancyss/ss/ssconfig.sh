@@ -1705,6 +1705,8 @@ refresh_node_direct_domain_file() {
 }
 
 refresh_node_direct_dns() {
+	local FSS_DETECT_RETURN_ONLY=1
+	local snap_dir=""
 	ulimit -n 16384 >/dev/null 2>&1 || true
 	refresh_node_direct_domain_file || return 1
 	[ "${ss_basic_enable}" = "1" ] || return 0
@@ -1715,9 +1717,22 @@ refresh_node_direct_dns() {
 		return 0
 		;;
 	esac
+	if type fss_dns_reload_snapshot >/dev/null 2>&1; then
+		if ! snap_dir="$(fss_dns_reload_snapshot)" || [ -z "${snap_dir}" ] || [ ! -d "${snap_dir}" ]; then
+			echo_date "[dns-reload] 创建回滚快照失败，保留当前运行中的解析服务。"
+			return 1
+		fi
+	fi
 	stop_dns_process
-	restart_dnsmasq
-	start_dns_x
+	if ! restart_dnsmasq || ! start_dns_x; then
+		if [ -n "${snap_dir}" ] && type fss_dns_reload_restore >/dev/null 2>&1; then
+			fss_dns_reload_restore "${snap_dir}" || true
+		fi
+		[ -n "${snap_dir}" ] && type fss_dns_reload_cleanup >/dev/null 2>&1 && fss_dns_reload_cleanup "${snap_dir}"
+		return 1
+	fi
+	[ -n "${snap_dir}" ] && type fss_dns_reload_cleanup >/dev/null 2>&1 && fss_dns_reload_cleanup "${snap_dir}"
+	return 0
 }
 
 refresh_current_node_server_ip_runtime() {
@@ -2709,7 +2724,10 @@ start_shunt_ipv6_dns_filter() {
 	[ "${ss_basic_dns_serverx}" = "1" ] && port=53
 	run_bg fss-dns-filter -rules "${FSS_SHUNT_DNS_IPV6_FILE}" -listen "[::]:${port}" \
 		-upstream "127.0.0.1:${FSS_SHUNT_DNS_UPSTREAM_PORT}" -ingress-ready "${FSS_SHUNT_DNS_READY_FILE}"
-	detect_running_status3 "fss-dns-filter" "${port}" "0" "1"
+	if ! detect_running_status3 "fss-dns-filter" "${port}" "0" "1" "both" "::" "return"; then
+		killall fss-dns-filter >/dev/null 2>&1 || true
+		return 1
+	fi
 }
 
 start_dns_x(){
@@ -2799,7 +2817,10 @@ start_dns_x(){
 		echo_date "start smartdns"
 		start_smartdns "${ss_basic_smrt}" || return 1
 	fi
-	start_shunt_ipv6_dns_filter
+	if ! start_shunt_ipv6_dns_filter; then
+		stop_dns_process
+		return 1
+	fi
 }
 
 smartdns_format_addr() {
@@ -3096,6 +3117,265 @@ EOF
 	esac
 }
 
+generate_runtime_hosts_file() {
+	local outfile="${1:-/tmp/etc/fss_hosts}"
+	local custom_etc_dir="${2:-}"
+	local out_dir="${outfile%/*}"
+	local tmpfile="${outfile}.$$"
+	local seen_files="" f="" real_f="" fsize=0
+	local hosts_candidates="" dnsmasq_conf="" dhcp_candidates=""
+
+	[ -n "${out_dir}" ] && [ "${out_dir}" != "${outfile}" ] && mkdir -p "${out_dir}" >/dev/null 2>&1 || true
+
+	if [ -n "${custom_etc_dir}" ]; then
+		hosts_candidates="${custom_etc_dir}/hosts"
+		dhcp_candidates="${custom_etc_dir}/hosts.dnsmasq"
+		[ -r "${custom_etc_dir}/dnsmasq.conf" ] && dnsmasq_conf="${custom_etc_dir}/dnsmasq.conf"
+	else
+		hosts_candidates="/etc/hosts /tmp/etc/hosts"
+		dhcp_candidates="/etc/hosts.dnsmasq /tmp/etc/hosts.dnsmasq"
+		[ -r /etc/dnsmasq.conf ] && dnsmasq_conf="/etc/dnsmasq.conf"
+		[ -z "${dnsmasq_conf}" ] && [ -r /tmp/etc/dnsmasq.conf ] && dnsmasq_conf="/tmp/etc/dnsmasq.conf"
+	fi
+
+	# Deterministic conflict precedence (first-wins per ip-family + lowercase hostname):
+	#   1. /etc/hosts (router built-in names: localhost, router.asus.com, asusrouter.com, etc.)
+	#   2. /etc/dnsmasq.conf explicit address= and host-record= directives (e.g. findasus.local)
+	#   3. /etc/hosts.dnsmasq (static DHCP / LAN leases)
+	#   4. addn-hosts= referenced by /etc/dnsmasq.conf (safe regular files <= 256 KB)
+	{
+		# 1. Primary hosts files
+		for f in ${hosts_candidates}; do
+			[ -r "${f}" ] && [ -s "${f}" ] || continue
+			real_f="$(readlink -f "${f}" 2>/dev/null || echo "${f}")"
+			[ -n "${real_f}" ] || real_f="${f}"
+			case "${seen_files}" in
+			*"|${real_f}|"*) continue ;;
+			esac
+			seen_files="${seen_files}|${real_f}|"
+			cat "${f}" 2>/dev/null
+			echo ""
+		done
+
+		# 2. Explicit address= and host-record= directives from dnsmasq.conf
+		if [ -n "${dnsmasq_conf}" ]; then
+			tr -d '\r' < "${dnsmasq_conf}" 2>/dev/null | awk '
+				function valid_ipv4(ip,    a, n, i) {
+					n = split(ip, a, ".")
+					if (n != 4 || ip == "0.0.0.0") return 0
+					for (i = 1; i <= 4; i++) {
+						if (a[i] !~ /^[0-9]+$/ || length(a[i]) > 3 || (a[i] + 0) > 255) return 0
+					}
+					return 1
+				}
+				function valid_ipv6(ip,    tmp, parts, n, i, dcolon, non_zero) {
+					if (index(ip, ":") == 0 || ip !~ /^[0-9a-fA-F:]+$/) return 0
+					tmp = ip
+					dcolon = gsub(/::/, "::", tmp)
+					if (dcolon > 1 || index(ip, ":::") > 0) return 0
+					if (dcolon == 0) {
+						n = split(ip, parts, ":")
+						if (n != 8) return 0
+					} else {
+						n = split(ip, parts, ":")
+						if (n > 8) return 0
+					}
+					non_zero = 0
+					for (i = 1; i <= n; i++) {
+						if (parts[i] == "") continue
+						if (length(parts[i]) > 4) return 0
+						if (parts[i] ~ /[1-9a-fA-F]/) non_zero = 1
+					}
+					return non_zero
+				}
+				function valid_ip(ip) {
+					return (valid_ipv4(ip) || valid_ipv6(ip))
+				}
+				function clean_host(h,    labels, n, i) {
+					gsub(/^[ \t]+|[ \t]+$/, "", h)
+					sub(/^\.+/, "", h)
+					sub(/\.+$/, "", h)
+					if (h == "" || length(h) > 253 || index(h, "..") > 0) return ""
+					if (h !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) return ""
+					n = split(h, labels, ".")
+					for (i = 1; i <= n; i++) {
+						if (labels[i] == "" || length(labels[i]) > 63) return ""
+						if (labels[i] ~ /^-/ || labels[i] ~ /-$/) return ""
+					}
+					return h
+				}
+				{
+					line = $0
+					sub(/[ \t]*#.*$/, "", line)
+					gsub(/^[ \t]+|[ \t]+$/, "", line)
+					if (line == "") next
+
+					if (line ~ /^address=\//) {
+						sub(/^address=\//, "", line)
+						n = split(line, parts, "/")
+						if (n < 2) next
+						ip = parts[n]
+						gsub(/^[ \t]+|[ \t]+$/, "", ip)
+						if (!valid_ip(ip)) next
+						for (i = 1; i < n; i++) {
+							dom = clean_host(parts[i])
+							if (dom != "") print ip, dom
+						}
+						next
+					}
+
+					if (line ~ /^host-record=/) {
+						sub(/^host-record=/, "", line)
+						n = split(line, parts, ",")
+						if (n < 2) next
+						n_hosts = 0
+						n_ips = 0
+						bad = 0
+						seen_ip = 0
+						for (i = 1; i <= n; i++) {
+							tok = parts[i]
+							gsub(/^[ \t]+|[ \t]+$/, "", tok)
+							if (tok == "") { bad = 1; break }
+							if (!seen_ip) {
+								if (valid_ip(tok)) {
+									seen_ip = 1
+									ips[++n_ips] = tok
+								} else {
+									h = clean_host(tok)
+									if (h == "") { bad = 1; break }
+									hosts[++n_hosts] = h
+								}
+							} else {
+								if (valid_ip(tok)) {
+									ips[++n_ips] = tok
+								} else if (i == n && tok ~ /^[0-9]+$/) {
+									# optional trailing TTL
+								} else {
+									bad = 1
+									break
+								}
+							}
+						}
+						if (!bad && n_hosts > 0 && n_ips > 0) {
+							for (i = 1; i <= n_ips; i++) {
+								for (j = 1; j <= n_hosts; j++) {
+									print ips[i], hosts[j]
+								}
+							}
+						}
+						next
+					}
+				}
+			'
+		fi
+
+		# 3. Static DHCP hosts files
+		for f in ${dhcp_candidates}; do
+			[ -r "${f}" ] && [ -s "${f}" ] || continue
+			real_f="$(readlink -f "${f}" 2>/dev/null || echo "${f}")"
+			[ -n "${real_f}" ] || real_f="${f}"
+			case "${seen_files}" in
+			*"|${real_f}|"*) continue ;;
+			esac
+			seen_files="${seen_files}|${real_f}|"
+			cat "${f}" 2>/dev/null
+			echo ""
+		done
+
+		# 4. Safe addn-hosts files declared in dnsmasq.conf (skip oversized adblock lists > 256KB)
+		if [ -n "${dnsmasq_conf}" ]; then
+			while IFS= read -r f; do
+				[ -n "${f}" ] || continue
+				case "${f}" in
+				/*) ;;
+				*) continue ;;
+				esac
+				case "${f}" in
+				*..*|*[[:space:]]*|*';'*|*'|'*|*'$'*|*'`'*) continue ;;
+				esac
+				[ -f "${f}" ] && [ -r "${f}" ] && [ -s "${f}" ] || continue
+				real_f="$(readlink -f "${f}" 2>/dev/null || echo "${f}")"
+				[ -n "${real_f}" ] || real_f="${f}"
+				case "${seen_files}" in
+				*"|${real_f}|"*) continue ;;
+				esac
+				fsize="$(wc -c < "${real_f}" 2>/dev/null | awk '{print $1}')"
+				[ -n "${fsize}" ] && [ "${fsize}" -gt 262144 ] 2>/dev/null && continue
+				seen_files="${seen_files}|${real_f}|"
+				cat "${real_f}" 2>/dev/null
+				echo ""
+			done <<-EOF
+$(tr -d '\r' < "${dnsmasq_conf}" 2>/dev/null | awk -F '=' '/^[ \t]*addn-hosts=/ { sub(/[ \t]*#.*$/, "", $2); sub(/^[ \t]+/, "", $2); sub(/[ \t]+$/, "", $2); if ($2 != "") print $2 }')
+			EOF
+		fi
+	} | tr -d '\r' | awk '
+		function valid_ipv4(ip,    a, n, i) {
+			n = split(ip, a, ".")
+			if (n != 4 || ip == "0.0.0.0") return 0
+			for (i = 1; i <= 4; i++) {
+				if (a[i] !~ /^[0-9]+$/ || length(a[i]) > 3 || (a[i] + 0) > 255) return 0
+			}
+			return 1
+		}
+		function valid_ipv6(ip,    tmp, parts, n, i, dcolon, non_zero) {
+			if (index(ip, ":") == 0 || ip !~ /^[0-9a-fA-F:]+$/) return 0
+			tmp = ip
+			dcolon = gsub(/::/, "::", tmp)
+			if (dcolon > 1 || index(ip, ":::") > 0) return 0
+			if (dcolon == 0) {
+				n = split(ip, parts, ":")
+				if (n != 8) return 0
+			} else {
+				n = split(ip, parts, ":")
+				if (n > 8) return 0
+			}
+			non_zero = 0
+			for (i = 1; i <= n; i++) {
+				if (parts[i] == "") continue
+				if (length(parts[i]) > 4) return 0
+				if (parts[i] ~ /[1-9a-fA-F]/) non_zero = 1
+			}
+			return non_zero
+		}
+		function clean_host(h,    labels, n, i) {
+			sub(/\.+$/, "", h)
+			if (h == "" || length(h) > 253 || index(h, "..") > 0) return ""
+			if (h !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) return ""
+			n = split(h, labels, ".")
+			for (i = 1; i <= n; i++) {
+				if (labels[i] == "" || length(labels[i]) > 63) return ""
+				if (labels[i] ~ /^-/ || labels[i] ~ /-$/) return ""
+			}
+			return h
+		}
+		{
+			sub(/#.*$/, "")
+			if (NF < 2) next
+			ip = $1
+			fam = ""
+			if (valid_ipv4(ip)) {
+				fam = "4"
+			} else if (valid_ipv6(ip)) {
+				fam = "6"
+			} else {
+				next
+			}
+			out = ""
+			for (i = 2; i <= NF; i++) {
+				h = clean_host($i)
+				if (h == "") continue
+				key = fam ":" tolower(h)
+				if (!(key in seen)) {
+					seen[key] = 1
+					out = (out == "" ? h : out " " h)
+				}
+			}
+			if (out != "") print ip, out
+		}
+	' > "${tmpfile}"
+	mv -f "${tmpfile}" "${outfile}" 2>/dev/null || rm -f "${tmpfile}"
+}
+
 smartdns_generate_runtime_conf() {
 	local outfile="$1"
 	local mode="$2"
@@ -3107,17 +3387,27 @@ smartdns_generate_runtime_conf() {
 	local airport_dns_group=""
 	local airport_domain_file=""
 	local airport_dns_file=""
+	local runtime_hosts_file="${FSS_RUNTIME_HOSTS_FILE:-/tmp/etc/fss_hosts}"
 	[ "${ss_basic_dns_serverx}" = "1" ] && listen_port="53"
 	local bind_addr="[::]"
 	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
 		bind_addr="127.0.0.1"
 		listen_port="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
 	fi
+	if [ "${ss_basic_dns_serverx}" = "1" ] && type generate_runtime_hosts_file >/dev/null 2>&1; then
+		generate_runtime_hosts_file "${runtime_hosts_file}" "${FSS_HOSTS_ETC_DIR:-}"
+	fi
 	: > "${outfile}"
 	[ "${mode}" = "3" ] && generate_smartdns_whitelist_file /tmp/whitelist_ip.txt
 	cat > "${outfile}" <<-EOF
 # Auto-generated by fancyss.
 bind ${bind_addr}:${listen_port}
+bind-tcp ${bind_addr}:${listen_port}
+EOF
+	if [ "${ss_basic_dns_serverx}" = "1" ] && [ -s "${runtime_hosts_file}" ]; then
+		echo "hosts-file ${runtime_hosts_file}" >> "${outfile}"
+	fi
+	cat >> "${outfile}" <<-EOF
 
 domain-set -name chnlist -file /tmp/chnlist.txt
 domain-set -name gfwlist -file /tmp/gfwlist.txt
@@ -3125,9 +3415,6 @@ domain-set -name rotlist -file /koolshare/ss/rules/rotlist.txt
 domain-set -name white_list -file /tmp/white_list.txt
 domain-set -name black_list -file /tmp/black_list.txt
 EOF
-	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
-		echo "bind-tcp ${bind_addr}:${listen_port}" >> "${outfile}"
-	fi
 	while IFS="$(printf '\037')" read -r airport_identity airport_label airport_plan
 	do
 		[ -n "${airport_identity}" ] || continue
@@ -3155,19 +3442,6 @@ $(fss_airport_special_iter_active_tsv 2>/dev/null)
 	[ "${mode}" = "3" ] && echo "conf-file /tmp/whitelist_ip.txt" >> "${outfile}"
 	echo "" >> "${outfile}"
 	[ "${ss_basic_block_resov}" = "1" ] && echo "address /domain-set:block_list/#" >> "${outfile}"
-	while IFS="$(printf '\037')" read -r airport_identity airport_label airport_plan
-	do
-		[ -n "${airport_identity}" ] || continue
-		airport_group="$(smartdns_airport_group_name "${airport_identity}" 2>/dev/null)" || continue
-		airport_dns_group="$(smartdns_airport_dns_group_name "${airport_identity}" 2>/dev/null)" || continue
-		airport_domain_file="$(fss_airport_special_runtime_domain_file "${airport_identity}" 2>/dev/null)" || continue
-		airport_dns_file="$(fss_airport_special_runtime_dns_file "${airport_identity}" 2>/dev/null)" || continue
-		[ -s "${airport_dns_file}" ] && echo "domain-rules /domain-set:${airport_dns_group}/ -p #4:chnlist,#6:chnlist6 -c ping,tcp:80,tcp:443 -r first-ping -d yes -n chn" >> "${outfile}"
-		[ -s "${airport_domain_file}" ] && echo "domain-rules /domain-set:${airport_group}/ -c none -n ${airport_group}" >> "${outfile}"
-	done <<-EOF
-$(fss_airport_special_iter_active_tsv 2>/dev/null)
-	EOF
-	[ -s /tmp/ss_node_domains.txt ] && echo "domain-rules /domain-set:node_direct/ -p #4:chnlist,#6:chnlist6 -c ping,tcp:80,tcp:443 -r first-ping -d yes -n chn" >> "${outfile}"
 	cat >> "${outfile}" <<-'EOF'
 
 domain-rules /domain-set:chnlist/ -p #4:chnlist,#6:chnlist6 -c ping,tcp:80,tcp:443 -r first-ping -d yes -n chn
@@ -3181,6 +3455,29 @@ domain-rules /domain-set:gfwlist/ -p #4:gfwlist,#6:gfwlist6 -c none -n gfw
 domain-rules /domain-set:black_list/ -p #4:black_list,#6:black_list6 -c none -n gfw
 domain-rules /domain-set:rotlist/ -p #4:router,#6:router6 -c none -n gfw
 EOF
+	# Node direct domains and airport special/DNS groups must appear AFTER proxy lists
+	# and explicitly target ignlist/ignlist6 so overlapping proxy parent domains never
+	# leak proxy ipset or -n gfw inheritance into bootstrap/node resolution (anti-loop).
+	[ -s /tmp/ss_node_domains.txt ] && echo "domain-rules /domain-set:node_direct/ -p #4:ignlist,#6:ignlist6 -c ping,tcp:80,tcp:443 -r first-ping -d yes -n chn" >> "${outfile}"
+	while IFS="$(printf '\037')" read -r airport_identity airport_label airport_plan
+	do
+		[ -n "${airport_identity}" ] || continue
+		airport_group="$(smartdns_airport_group_name "${airport_identity}" 2>/dev/null)" || continue
+		airport_domain_file="$(fss_airport_special_runtime_domain_file "${airport_identity}" 2>/dev/null)" || continue
+		[ -s "${airport_domain_file}" ] && echo "domain-rules /domain-set:${airport_group}/ -p #4:ignlist,#6:ignlist6 -c none -n ${airport_group}" >> "${outfile}"
+	done <<-EOF
+$(fss_airport_special_iter_active_tsv 2>/dev/null)
+	EOF
+	while IFS="$(printf '\037')" read -r airport_identity airport_label airport_plan
+	do
+		[ -n "${airport_identity}" ] || continue
+		airport_dns_group="$(smartdns_airport_dns_group_name "${airport_identity}" 2>/dev/null)" || continue
+		airport_dns_file="$(fss_airport_special_runtime_dns_file "${airport_identity}" 2>/dev/null)" || continue
+		[ -s "${airport_dns_file}" ] && echo "domain-rules /domain-set:${airport_dns_group}/ -p #4:ignlist,#6:ignlist6 -c ping,tcp:80,tcp:443 -r first-ping -d yes -n chn" >> "${outfile}"
+	done <<-EOF
+$(fss_airport_special_iter_active_tsv 2>/dev/null)
+	EOF
+	echo "domain-rules /asuscomm.com/ -no-cache" >> "${outfile}"
 	case "${mode}" in
 	1)
 		cat >> "${outfile}" <<-'EOF'
@@ -3205,7 +3502,7 @@ EOF
 		;;
 	esac
 	cat >> "${outfile}" <<-EOF
-cache-persist yes
+cache-persist no
 cache-file /tmp/smartdns_${mode}.cache
 prefetch-domain yes
 EOF
@@ -3262,58 +3559,48 @@ $(fss_airport_special_iter_active_tsv 2>/dev/null)
 start_smartdns(){
 	local idx=$1
 	local smartdns_conf=/tmp/smartdns_fancyss.conf
+	local listen_port="7913"
+	local bind_addr="::"
+	local force_check=""
 
 	rm -rf /tmp/smartdns_log.txt
 	rm -rf /tmp/smartdns_audit.txt
+	# Flush persisted SmartDNS cache files so rebuilt ipsets (ignlist/gfwlist/white_list/black_list)
+	# never desync from stale cached records that skip ipset insertion on cache hit.
+	rm -f /tmp/smartdns_*.cache
 
-	if [ "${_node_change_status}" == "1" ];then
-		if [ -f "/tmp/smartdns_${last_node_indx}.cache" ];then
-			echo_date "smartdns缓存：检测到上次节点【${last_node_name}】上次使用的缓存，备份以备下次切换回使用。"
-			mv /tmp/smartdns_${last_node_indx}.cache /tmp/smartdns_${last_node_indx}_${last_node_hash}.cache
-		fi
-		if [ -f "/tmp/smartdns_${idx}_${curr_node_hash}.cache" ];then
-			echo_date "smartdns缓存：检测到节点【${ss_basic_name}】上次使用的缓存，加载到/tmp/smartdns_${idx}.cache..."
-			mv /tmp/smartdns_${idx}_${curr_node_hash}.cache /tmp/smartdns_${idx}.cache
-		else
-			echo_date "smartdns缓存：没有检测到节点【${ss_basic_name}】上次使用的缓存"
-		fi
-	elif [ "${_node_change_status}" == "0" ];then
-		if [ -f "/tmp/smartdns_${last_node_indx}.cache" ];then
-			echo_date "smartdns缓存：检测到节点未切换，保留smartdns缓存文件..."
-		else
-			echo_date "smartdns缓存：检测到节点未切换，新建smartdns缓存文件..."
-		fi
-	elif [ "${_node_change_status}" == "2" ];then
-		if [ -f "/tmp/smartdns_${idx}_${curr_node_hash}.cache" ];then
-			echo_date "smartdns缓存：检测到节点【${ss_basic_name}】上次使用的缓存，加载到/tmp/smartdns_${idx}.cache...."
-			mv /tmp/smartdns_${idx}_${curr_node_hash}.cache /tmp/smartdns_${idx}.cache
-		else
-			echo_date "smartdns缓存：没有检测到节点【${ss_basic_name}】上次使用的缓存!"
-		fi
+	[ "${ss_basic_dns_serverx}" = "1" ] && listen_port="53"
+	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
+		bind_addr="127.0.0.1"
+		listen_port="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
+		force_check=1
 	fi
 
 	echo_date "生成smartdns运行时配置：${smartdns_conf}"
-	smartdns_generate_runtime_conf "${smartdns_conf}" "${idx}"
+	if ! smartdns_generate_runtime_conf "${smartdns_conf}.$$" "${idx}" || ! mv -f "${smartdns_conf}.$$" "${smartdns_conf}"; then
+		rm -f "${smartdns_conf}.$$"
+		return 1
+	fi
 
 	echo_date "启动smartdns，使用smartdns配置文件：${smartdns_conf}"
 	run_bg smartdns -c ${smartdns_conf}
-	local listen_ports="53|7913" force_check=""
-	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
-		listen_ports="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
-		force_check=1
+	if ! detect_running_status3 "smartdns" "${listen_port}" "0" "${force_check}" "both" "${bind_addr}" "return"; then
+		killall smartdns >/dev/null 2>&1 || true
+		return 1
 	fi
-	detect_running_status3 "smartdns" "${listen_ports}" "0" "${force_check}" || return 1
-
-	local caches=$(head /tmp/smartdns_log.txt 2>/dev/null | grep "load cache file" | awk '{print $(NF-1)}')
-	if [ -n "${caches}" ];then
-		echo_date "smartdns启动成功，成功加载缓存：${caches}条"
-	else
-		echo_date "smartdns启动成功!"
-	fi
+	echo_date "smartdns启动成功!"
 }
 
 prepare_chng_hosts() {
 	local hosts_dir="${1:-/tmp/etc}"
+	if [ "${ss_basic_dns_serverx}" = "1" ] && type generate_runtime_hosts_file >/dev/null 2>&1; then
+		if [ "${hosts_dir}" = "/tmp/etc" ]; then
+			generate_runtime_hosts_file "${hosts_dir}/chng_hosts" "${FSS_HOSTS_ETC_DIR:-}"
+		else
+			generate_runtime_hosts_file "${hosts_dir}/chng_hosts" "${hosts_dir}"
+		fi
+		return 0
+	fi
 	cp -rf "${hosts_dir}/hosts" "${hosts_dir}/chng_hosts"
 	sed -i 's/\.[[:space:]]/ /g;s/\.$//' "${hosts_dir}/chng_hosts"
 }
@@ -3788,19 +4075,19 @@ start_chinadns_ng(){
 		local chng_bind_port=7913
 	fi
 
-	local chng_bind_addr="::" chng_protocol="@udp"
+	local chng_bind_addr="::" chng_force_check=""
 	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
 		chng_bind_addr="127.0.0.1"
 		chng_bind_port="${FSS_SHUNT_DNS_UPSTREAM_PORT}"
-		chng_protocol=""
+		chng_force_check="1"
 	fi
 
 	# gen chinadns-ng conf
 	rm -rf /tmp/chinadns_ng.conf
 	cat >>"/tmp/chinadns_ng.conf" <<-EOF
-		# 监听地址和端口
+		# 监听地址和端口（同时监听 UDP 与 TCP，避免 dnsmasq 或客户端 TCP DNS 查询被断开）
 		bind-addr ${chng_bind_addr}
-		bind-port ${chng_bind_port}${chng_protocol}
+		bind-port ${chng_bind_port}
 
 		proxy-server socks5://127.0.0.1:23456
 		proxy-group gfw,black,router
@@ -3874,6 +4161,7 @@ start_chinadns_ng(){
 			group node
 			group-dnl /tmp/ss_node_domains.txt
 			group-upstream ${CDNS_LINE}
+			group-ipset ignlist,ignlist6
 
 		EOF
 	fi
@@ -4005,9 +4293,9 @@ start_chinadns_ng(){
 		env -i PATH="${PATH}" chinadns-ng -C /tmp/chinadns_ng.conf >/dev/null 2>&1 &
 	fi
 	
-	detect_running_status chinadns-ng || return 1
-	if [ "${FSS_SHUNT_DNS_FILTER_ACTIVE:-}" = "1" ]; then
-		detect_running_status3 "chinadns-ng" "${chng_bind_port}" "0" "1" || return 1
+	if ! detect_running_status3 "chinadns-ng" "${chng_bind_port}" "0" "${chng_force_check}" "both" "${chng_bind_addr}" "return"; then
+		killall chinadns-ng >/dev/null 2>&1 || true
+		return 1
 	fi
 	echo_date "---------------------------------------------------------"
 }
@@ -8213,7 +8501,7 @@ fallback_ipv6_proxy_to_ipv4() {
 	disable_ipv6_proxy_runtime
 	echo_date "↪ 已同步关闭前端的IPv6代理开关，并强制开启代理域名IPv6过滤。"
 	stop_dns_process
-	start_dns_x
+	start_dns_x || close_in_five flag
 	echo_date "✅ 已回退为IPv4代理模式，IPv4透明代理规则继续生效。"
 }
 
@@ -10061,8 +10349,202 @@ dns_udp_relay_targets_match_runtime() {
 	[ "${desired_relays}" = "${active_relays}" ]
 }
 
+fss_dns_reload_snapshot() {
+	local snap_dir=""
+	local proc_root="${FSS_PROC_ROOT:-/proc}"
+	local prev_resolver=""
+	local filter_pid=""
+
+	if type fss_mktemp_dir >/dev/null 2>&1; then
+		snap_dir="$(fss_mktemp_dir fss_dns_reload)" || return 1
+	else
+		snap_dir="/tmp/fss_dns_reload.$$"
+		mkdir -p "${snap_dir}" || return 1
+	fi
+	[ -n "${snap_dir}" ] && [ -d "${snap_dir}" ] || return 1
+
+	if pidof smartdns >/dev/null 2>&1; then
+		prev_resolver="smartdns"
+	elif pidof chinadns-ng >/dev/null 2>&1; then
+		prev_resolver="chinadns-ng"
+	fi
+	if ! printf '%s\n' "${prev_resolver}" > "${snap_dir}/resolver"; then
+		rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+		return 1
+	fi
+
+	filter_pid="$(pidof fss-dns-filter 2>/dev/null | awk '{print $1}')"
+	if [ -n "${filter_pid}" ]; then
+		if ! printf '1\n' > "${snap_dir}/filter_active"; then
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		fi
+		if [ -r "${proc_root}/${filter_pid}/cmdline" ]; then
+			if ! tr '\0' '\n' < "${proc_root}/${filter_pid}/cmdline" > "${snap_dir}/filter_cmdline" 2>/dev/null; then
+				rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+				return 1
+			fi
+		fi
+	fi
+
+	if [ -f /tmp/smartdns_fancyss.conf ]; then
+		cp -f /tmp/smartdns_fancyss.conf "${snap_dir}/smartdns_fancyss.conf" 2>/dev/null || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+	fi
+	if [ -f /tmp/chinadns_ng.conf ]; then
+		cp -f /tmp/chinadns_ng.conf "${snap_dir}/chinadns_ng.conf" 2>/dev/null || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+	fi
+	if [ -f /tmp/etc/fss_hosts ]; then
+		cp -f /tmp/etc/fss_hosts "${snap_dir}/fss_hosts" 2>/dev/null || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+	fi
+	if [ -f /tmp/etc/chng_hosts ]; then
+		cp -f /tmp/etc/chng_hosts "${snap_dir}/chng_hosts" 2>/dev/null || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+	fi
+	if [ -f /tmp/custom.conf ]; then
+		cp -f /tmp/custom.conf "${snap_dir}/custom.conf" 2>/dev/null || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+	fi
+
+	case "${prev_resolver}" in
+	smartdns)
+		[ -s "${snap_dir}/smartdns_fancyss.conf" ] || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+		;;
+	chinadns-ng)
+		[ -s "${snap_dir}/chinadns_ng.conf" ] || {
+			rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+			return 1
+		}
+		;;
+	esac
+
+	printf '%s\n' "${snap_dir}"
+}
+
+fss_dns_reload_cleanup() {
+	local snap_dir="$1"
+	[ -n "${snap_dir}" ] && [ -d "${snap_dir}" ] && rm -rf "${snap_dir}" >/dev/null 2>&1 || true
+}
+
+fss_dns_reload_restore() {
+	local FSS_DETECT_RETURN_ONLY=1
+	local snap_dir="$1"
+	local restore_dnsmasq="${2:-0}"
+	local prev_resolver=""
+	local bind_spec="" bind_addr="" bind_port=""
+	local filter_rules="" filter_listen="" filter_upstream="" filter_ready="" filter_port=""
+	local prev_arg="" cur_arg=""
+
+	[ -n "${snap_dir}" ] && [ -d "${snap_dir}" ] || return 1
+	[ -r "${snap_dir}/resolver" ] && read -r prev_resolver < "${snap_dir}/resolver"
+
+	echo_date "[dns-reload] 新 DNS 启动失败，正在回滚至原解析服务（${prev_resolver:-none}）..."
+	stop_dns_process
+
+	[ -f "${snap_dir}/smartdns_fancyss.conf" ] && cp -f "${snap_dir}/smartdns_fancyss.conf" /tmp/smartdns_fancyss.conf 2>/dev/null || true
+	[ -f "${snap_dir}/chinadns_ng.conf" ] && cp -f "${snap_dir}/chinadns_ng.conf" /tmp/chinadns_ng.conf 2>/dev/null || true
+	if [ -f "${snap_dir}/fss_hosts" ]; then
+		mkdir -p /tmp/etc >/dev/null 2>&1 || true
+		cp -f "${snap_dir}/fss_hosts" /tmp/etc/fss_hosts 2>/dev/null || true
+	fi
+	if [ -f "${snap_dir}/chng_hosts" ]; then
+		mkdir -p /tmp/etc >/dev/null 2>&1 || true
+		cp -f "${snap_dir}/chng_hosts" /tmp/etc/chng_hosts 2>/dev/null || true
+	fi
+	if [ "${restore_dnsmasq}" = "1" ]; then
+		if [ -f "${snap_dir}/custom.conf" ]; then
+			cp -f "${snap_dir}/custom.conf" /tmp/custom.conf 2>/dev/null || true
+		else
+			rm -f /tmp/custom.conf /jffs/configs/dnsmasq.d/custom.conf 2>/dev/null || true
+		fi
+		restart_dnsmasq >/dev/null 2>&1 || true
+	fi
+
+	case "${prev_resolver}" in
+	smartdns)
+		[ -s /tmp/smartdns_fancyss.conf ] || return 1
+		bind_spec="$(awk '$1 == "bind" { print $2; exit }' /tmp/smartdns_fancyss.conf 2>/dev/null)"
+		bind_port="${bind_spec##*:}"
+		bind_addr="${bind_spec%:*}"
+		bind_addr="${bind_addr#\[}"
+		bind_addr="${bind_addr%\]}"
+		[ -n "${bind_port}" ] || bind_port="7913"
+		[ -n "${bind_addr}" ] || bind_addr="::"
+		run_bg smartdns -c /tmp/smartdns_fancyss.conf
+		detect_running_status3 "smartdns" "${bind_port}" "0" "1" "both" "${bind_addr}" "return" || {
+			killall smartdns >/dev/null 2>&1 || true
+			return 1
+		}
+		;;
+	chinadns-ng)
+		[ -s /tmp/chinadns_ng.conf ] || return 1
+		bind_addr="$(awk '$1 == "bind-addr" { print $2; exit }' /tmp/chinadns_ng.conf 2>/dev/null)"
+		bind_port="$(awk '$1 == "bind-port" { sub(/@.*$/, "", $2); print $2; exit }' /tmp/chinadns_ng.conf 2>/dev/null)"
+		[ -n "${bind_port}" ] || bind_port="7913"
+		[ -n "${bind_addr}" ] || bind_addr="::"
+		env -i PATH="${PATH}" chinadns-ng -C /tmp/chinadns_ng.conf >/dev/null 2>&1 &
+		detect_running_status3 "chinadns-ng" "${bind_port}" "0" "1" "both" "${bind_addr}" "return" || {
+			killall chinadns-ng >/dev/null 2>&1 || true
+			return 1
+		}
+		;;
+	*)
+		return 0
+		;;
+	esac
+
+	if [ -f "${snap_dir}/filter_active" ]; then
+		if [ -s "${snap_dir}/filter_cmdline" ]; then
+			while IFS= read -r cur_arg; do
+				case "${prev_arg}" in
+				-rules) filter_rules="${cur_arg}" ;;
+				-listen) filter_listen="${cur_arg}" ;;
+				-upstream) filter_upstream="${cur_arg}" ;;
+				-ingress-ready) filter_ready="${cur_arg}" ;;
+				esac
+				prev_arg="${cur_arg}"
+			done < "${snap_dir}/filter_cmdline"
+		fi
+		[ -n "${filter_rules}" ] || filter_rules="${FSS_SHUNT_DNS_IPV6_FILE}"
+		[ -n "${filter_ready}" ] || filter_ready="${FSS_SHUNT_DNS_READY_FILE}"
+		[ -n "${filter_upstream}" ] || filter_upstream="127.0.0.1:${bind_port}"
+		if [ -z "${filter_listen}" ]; then
+			filter_port="7913"
+			[ "${ss_basic_dns_serverx}" = "1" ] && filter_port="53"
+			filter_listen="[::]:${filter_port}"
+		else
+			filter_port="${filter_listen##*:}"
+		fi
+		run_bg fss-dns-filter -rules "${filter_rules}" -listen "${filter_listen}" \
+			-upstream "${filter_upstream}" -ingress-ready "${filter_ready}"
+		detect_running_status3 "fss-dns-filter" "${filter_port}" "0" "1" "both" "::" "return" || {
+			killall fss-dns-filter >/dev/null 2>&1 || true
+			return 1
+		}
+	fi
+	echo_date "[dns-reload] 已恢复原解析服务（${prev_resolver}）。"
+	return 0
+}
+
 reload_dns_only() {
+	local FSS_DETECT_RETURN_ONLY=1
 	local socks5_open=""
+	local snap_dir=""
 	ipv6_rule_policy_requires_restart && return 1
 
 	echo_date "[partial-reload] 正在校验 DNS 局部重载前置条件..."
@@ -10101,10 +10583,21 @@ reload_dns_only() {
 
 	echo_date "[partial-reload] 正在局部重载 DNS 服务（不中断代理主程序与防火墙）..."
 	ulimit -n 16384 >/dev/null 2>&1 || true
+	if type fss_dns_reload_snapshot >/dev/null 2>&1; then
+		if ! snap_dir="$(fss_dns_reload_snapshot)" || [ -z "${snap_dir}" ] || [ ! -d "${snap_dir}" ]; then
+			echo_date "[dns-reload] 创建回滚快照失败，保留当前运行中的解析服务。"
+			return 1
+		fi
+	fi
 	stop_dns_process
-	create_dnsmasq_conf || return 1
-	restart_dnsmasq || return 1
-	start_dns_x || return 1
+	if ! create_dnsmasq_conf || ! restart_dnsmasq || ! start_dns_x; then
+		if [ -n "${snap_dir}" ] && type fss_dns_reload_restore >/dev/null 2>&1; then
+			fss_dns_reload_restore "${snap_dir}" "1" || true
+		fi
+		[ -n "${snap_dir}" ] && type fss_dns_reload_cleanup >/dev/null 2>&1 && fss_dns_reload_cleanup "${snap_dir}"
+		return 1
+	fi
+	[ -n "${snap_dir}" ] && type fss_dns_reload_cleanup >/dev/null 2>&1 && fss_dns_reload_cleanup "${snap_dir}"
 	echo_date "[partial-reload] DNS 服务局部重载完成。"
 	return 0
 }
@@ -10112,6 +10605,8 @@ reload_dns_only() {
 reload_dns_process() {
 	local FSS_PARTIAL_RELOAD=1
 	local FSS_FAIL_CLOSED_RESTART=1
+	local FSS_DETECT_RETURN_ONLY=1
+	local snap_dir=""
 
 	ulimit -n 16384 >/dev/null 2>&1 || true
 	ipv6_rule_policy_requires_restart && return 1
@@ -10122,8 +10617,22 @@ reload_dns_process() {
 	init_current_node_server_state
 	check_internet6_pre || true
 	sync_dns_ipv6_policy
+	if type fss_dns_reload_snapshot >/dev/null 2>&1; then
+		if ! snap_dir="$(fss_dns_reload_snapshot)" || [ -z "${snap_dir}" ] || [ ! -d "${snap_dir}" ]; then
+			echo_date "[dns-reload] 创建回滚快照失败，保留当前运行中的解析服务。"
+			return 1
+		fi
+	fi
 	stop_dns_process
-	start_dns_x
+	if ! start_dns_x; then
+		if [ -n "${snap_dir}" ] && type fss_dns_reload_restore >/dev/null 2>&1; then
+			fss_dns_reload_restore "${snap_dir}" "0" || true
+		fi
+		[ -n "${snap_dir}" ] && type fss_dns_reload_cleanup >/dev/null 2>&1 && fss_dns_reload_cleanup "${snap_dir}"
+		return 1
+	fi
+	[ -n "${snap_dir}" ] && type fss_dns_reload_cleanup >/dev/null 2>&1 && fss_dns_reload_cleanup "${snap_dir}"
+	return 0
 }
 
 reload_scopes() {

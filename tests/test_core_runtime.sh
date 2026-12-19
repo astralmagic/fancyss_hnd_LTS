@@ -41,13 +41,19 @@ CONF
 dnsdist --supervised --disable-syslog -C "$work/dnsdist.conf" >dnsdist.log 2>&1 &
 upstream_pid=$!
 
+cat > hosts <<'HOSTS'
+192.0.2.55 router.asus.com asusrouter.com
+HOSTS
 cat > smartdns.conf <<CONF
 bind 127.0.0.1:16053
+bind-tcp 127.0.0.1:16053
+hosts-file $work/hosts
 speed-check-mode none
-cache-size 0
+cache-size 128
 log-file $work/smartdns.log
 ca-file $work/cert.pem
 domain-rules /outside.example/ -n airport_fixture
+domain-rules /asuscomm.com/ -no-cache
 CONF
 # Use the plugin's upstream generators, including its subscription DoH format.
 for fn in fss_dns_sanitize_token smartdns_format_addr smartdns_server_flags smartdns_append_server_line \
@@ -62,15 +68,17 @@ smartdns_append_server_line smartdns.conf udp 127.0.0.1 15453 '' '' "$(smartdns_
 smartdns_append_airport_node_servers_by_identity smartdns.conf fixture
 
 wait_for_answer() {
-    local name=$1 expected=$2
+    local name=$1 expected=$2 proto=${3:-udp}
+    local dig_flag=""
+    if [[ $proto == tcp ]]; then dig_flag="+tcp"; fi
     for _ in {1..20}; do
         kill -0 "$upstream_pid" && kill -0 "$dns_pid" || return 1
-        if [[ $(dig +short +tries=1 +time=1 @127.0.0.1 -p 16053 "$name" A) == "$expected" ]]; then
+        if [[ $(dig $dig_flag +short +tries=1 +time=1 @127.0.0.1 -p 16053 "$name" A) == "$expected" ]]; then
             return 0
         fi
         sleep 0.25
     done
-    echo "Expected $name to resolve to $expected" >&2
+    echo "Expected $name ($proto) to resolve to $expected" >&2
     return 1
 }
 
@@ -88,9 +96,13 @@ for arch in armv7 arm64; do
     for start in 1 2; do
         "$emulator" "./smartdns_$arch" -f -c "$work/smartdns.conf" -p "$work/smartdns.pid" >>console.log 2>&1 &
         dns_pid=$!
-        wait_for_answer inside.example 192.0.2.11
-        wait_for_answer outside.example 192.0.2.22
-        echo "SmartDNS $arch start $start passed UDP and DoH routing"
+        wait_for_answer inside.example 192.0.2.11 udp
+        wait_for_answer inside.example 192.0.2.11 tcp
+        wait_for_answer outside.example 192.0.2.22 udp
+        wait_for_answer router.asus.com 192.0.2.55 udp
+        wait_for_answer asusrouter.com 192.0.2.55 tcp
+        wait_for_answer ddns.asuscomm.com 192.0.2.11 udp
+        echo "SmartDNS $arch start $start passed UDP, TCP, hosts-file, asuscomm no-cache and DoH routing"
         kill "$dns_pid"
         wait "$dns_pid" || [[ $? == 143 ]]
         dns_pid=
