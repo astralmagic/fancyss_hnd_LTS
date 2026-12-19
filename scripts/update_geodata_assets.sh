@@ -582,7 +582,7 @@ build_asset_family() {
 				exit 1
 			}
 			cat "$out_file" > "$tmp_file"
-		elif [ "$DO_FETCH" = "1" ]; then
+		elif [ "$DO_FETCH" = "1" ] || ! printf '%s' "$asset" | jq -e '.sources[] | select(.type | startswith("remote_"))' >/dev/null 2>&1; then
 			printf '%s' "$asset" | jq -c '.sources[]' | while IFS= read -r source
 			do
 				emit_source "$family" "$source"

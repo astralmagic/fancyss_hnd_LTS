@@ -622,9 +622,9 @@ update_gfwlist "$TMPROOT/work"
             original = output.read_bytes()
             original_manifest = manifest.read_bytes()
             self.assertEqual(gzip.decompress(original).decode().splitlines(), [
-                "first.example", "fourth.example", "second.example", "shared.example", "third.example",
+                "first.example", "fourth.example", "googleapis.cn", "second.example", "shared.example", "third.example",
             ])
-            self.assertEqual(json.loads(original_manifest)["gfwlist"]["count"], "5")
+            self.assertEqual(json.loads(original_manifest)["gfwlist"]["count"], "6")
             for name, bad in (("pexcn", "# empty"), ("loukky", "unusable data")):
                 with self.subTest(name=name):
                     saved = (inputs / name).read_bytes()
@@ -775,9 +775,17 @@ build_asset_family site
                 self.assertEqual(asset.read_text(), "domain:keep.example\n")
 
     def test_google_play_cn_routes_and_common_domains(self):
-        google_cn = (ROOT / "rules_ng2/site/google-cn.txt").read_text()
-        for domain in ("c.android.clients.google.com", "redirector.gvt1.com", "gvt1-cn.com"):
+        google_cn = set((ROOT / "rules_ng2/site/google-cn.txt").read_text().splitlines())
+        gfw = set((ROOT / "rules_ng2/site/gfw.txt").read_text().splitlines())
+        for domain in ("domain:dl.google.com", "domain:fonts.googleapis.com", "domain:gvt1-cn.com"):
             self.assertIn(domain, google_cn)
+        for excluded in (
+            "domain:c.android.clients.google.com",
+            "domain:redirector.gvt1.com",
+            "domain:safebrowsing.googleapis.com",
+        ):
+            self.assertNotIn(excluded, google_cn)
+        self.assertIn("domain:googleapis.cn", gfw)
         for name in ("google", "cn", "gfw"):
             self.assertGreater((ROOT / "rules_ng2/site" / f"{name}.txt").stat().st_size, 0)
 

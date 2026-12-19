@@ -230,6 +230,8 @@ plain_domain = re.compile(r"[a-z0-9._-]+\.[a-z0-9_-]+")
 ipv4 = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}")
 # Preserve the exclusions used by the router rules.
 excluded = ("hasi.", "v2ex", "apple.com", "m-team", "windowsupdate")
+# Always route googleapis.cn via proxy so Google Play APIs do not fall back to broken CN edges.
+forced_proxy = ("googleapis.cn",)
 
 def autoproxy_domains(path):
     raw = path.read_bytes().strip()
@@ -262,6 +264,7 @@ for name, reader in (("official", autoproxy_domains), ("loukky", autoproxy_domai
     if not domains:
         raise SystemExit(f"{name}: no usable domains")
     merged.update(domains)
+merged.update(forced_proxy)
 for domain in sorted(merged):
     print(domain)
 PY
@@ -283,12 +286,18 @@ update_chnlist_and_related() {
 	curl_download "https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/apple.china.conf" "$apple_conf" "download apple china domains"
 	curl_download "https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/google.china.conf" "$google_conf" "download google china domains"
 
+	# Exclude Google Play redirect/check endpoints from direct lists so downloads/updates
+	# and SafetyNet/Play Protect checks are not stuck on broken Mainland CN edges.
+	# Keep dl.google.com and fonts.googleapis.com direct.
+	local google_play_exclude_regex='^(redirector\.(xn--ngstr-lra8j\.com|gvt1\.com|gcpcdn\.gvt1\.com|offline-maps\.gvt1\.com|snap\.gvt1\.com|c\.play\.google\.com)|c\.android\.clients\.google\.com|safebrowsing\.googleapis\.com)$'
+
 	cat "$chn_conf" "$apple_conf" "$google_conf" \
 		| sed '/^#/d' \
 		| sed 's/server=\/\.//g' \
 		| sed 's/server=\///g' \
 		| sed -r 's/\/[^[:space:]]{1,30}//g' \
 		| sed '/^$/d' \
+		| grep -Ev "$google_play_exclude_regex" \
 		| sort -u >"$chn_txt"
 	update_generated_gz_rule "chnlist" "chnlist.gz" "$chn_txt"
 	rm -f "${CURR_PATH}/chnlist.txt" || true
@@ -308,6 +317,7 @@ update_chnlist_and_related() {
 		| sed 's/server=\///g' \
 		| sed -r 's/\/[^[:space:]]{1,30}//g' \
 		| sed '/^$/d' \
+		| grep -Ev "$google_play_exclude_regex" \
 		| sort -u >"$google_txt"
 	update_generated_txt_rule "google_china" "google_china.txt" "$google_txt"
 }
