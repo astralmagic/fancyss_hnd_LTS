@@ -6047,7 +6047,7 @@ can_reuse_wan_xray_config() {
 				if ! run jq -e '
 					(.api.tag // "") == "api"
 					and any(.inbounds[]?; .tag == "api-in" and .port == 10085)
-					and any(.routing.rules[]?; .ruleTag == "fss_default")
+					and any(.routing.rules[]?; ((.ruleTag // "") | test("^fss_default(__g[0-9]+(_[0-9]+)?)?$")))
 				' "${config_file}" >/dev/null 2>&1; then
 					return 1
 				fi
@@ -6495,7 +6495,7 @@ fss_xray_attach_hot_switch_skeleton() {
 				($rules | map(select(
 					(.inboundTag != ["api-in"])
 					and ((.ruleTag // "") != "fss_in_ipv6_exit")
-					and ((.ruleTag // "") != "fss_default")
+					and ((((.ruleTag // "") | test("^fss_default(__g[0-9]+(_[0-9]+)?)?$")) | not))
 				)) | length) == 0
 			)
 		) as $eligible

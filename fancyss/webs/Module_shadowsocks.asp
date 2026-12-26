@@ -8802,7 +8802,7 @@ function should_use_shunt_hot_reload(post_dbus){
 }
 var realtimeLogStartTimer = null;
 var textFilePollStates = {};
-function get_backend_action_profile(script, flag){
+function get_backend_action_profile(script, flag, arg){
 	var profile = {
 		logMode: "none",
 		logDelay: 1500
@@ -8814,12 +8814,14 @@ function get_backend_action_profile(script, flag){
 		profile.logMode = "realtime";
 		if (script == "ss_conf.sh" || script == "ss_update.sh") {
 			profile.logDelay = 1800;
+		} else if (script == "ss_config.sh" && (arg == "reload_node" || arg == "start_shunt_hot" || arg == "save_only")) {
+			profile.logDelay = 300;
 		}
 	}
 	return profile;
 }
-function should_use_realtime_log(script, flag){
-	return get_backend_action_profile(script, flag).logMode == "realtime";
+function should_use_realtime_log(script, flag, arg){
+	return get_backend_action_profile(script, flag, arg).logMode == "realtime";
 }
 function schedule_realtime_log_start(delayMs){
 	if (realtimeLogStartTimer){
@@ -8917,7 +8919,7 @@ function poll_text_file(opts){
 function push_data(script, arg, obj, flag){
 	if (!flag) showSSLoadingBar();
 	var id = parseInt(Math.random() * 100000000);
-	var actionProfile = get_backend_action_profile(script, flag);
+	var actionProfile = get_backend_action_profile(script, flag, arg);
 	if (script == "ss_config.sh") {
 		attach_schema2_postsave_marker(obj);
 	}

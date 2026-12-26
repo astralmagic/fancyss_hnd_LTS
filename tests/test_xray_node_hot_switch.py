@@ -57,17 +57,20 @@ if len(args) >= 2 and args[0] == "api" and args[1] == "ado":
     tags = [o.get("tag", "") for o in obs]
     log("XRAY_ADO:" + ",".join(tags))
     fail_tag = os.environ.get("FAKE_ADO_FAIL_TAG", "")
-    if fail_tag and fail_tag in tags:
-        log("XRAY_ADO_FAIL:" + fail_tag)
-        sys.exit(1)
     state = json.loads(state_path.read_text(encoding="utf-8"))
     existing = {{o.get("tag"): o for o in state.get("outbounds", [])}}
     for ob in obs:
         tag = ob.get("tag", "")
+        if fail_tag and tag == fail_tag:
+            log("XRAY_ADO_FAIL:" + fail_tag)
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            sys.exit(1)
         if tag in existing:
             log("XRAY_ADO_CONFLICT:" + tag)
+            state_path.write_text(json.dumps(state), encoding="utf-8")
             sys.exit(1)
         state["outbounds"].append(ob)
+        existing[tag] = ob
     state_path.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -116,6 +119,12 @@ def log(msg):
     with log_path.open("a", encoding="utf-8") as f:
         f.write(msg + "\\n")
 
+def get_arg(argv, flag):
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            return argv[i + 1]
+    return ""
+
 args = sys.argv[1:]
 if not args:
     sys.exit(1)
@@ -125,19 +134,73 @@ if cmd == "routing-list-rule":
     state = json.loads(state_path.read_text(encoding="utf-8"))
     mismatch_once = os.environ.get("FAKE_READBACK_MISMATCH_ONCE_FILE", "")
     if mismatch_once and Path(mismatch_once).exists():
-        # Trigger only after an adrules call has happened
-        if log_path.exists() and "XRAY_ADRULES:" in log_path.read_text(encoding="utf-8"):
-            Path(mismatch_once).unlink()
-            print(json.dumps({{"rules": [{{"rule_tag": "drifted", "tag": "bad"}}]}}))
-            sys.exit(0)
+        if log_path.exists():
+            txt = log_path.read_text(encoding="utf-8")
+            if "XAPI_RM_RULE:" in txt or "XRAY_ADRULES:" in txt:
+                Path(mismatch_once).unlink()
+                print(json.dumps({{"rules": [{{"rule_tag": "drifted", "tag": "bad"}}]}}))
+                sys.exit(0)
     print(json.dumps({{"rules": state.get("rules", [])}}))
     sys.exit(0)
 
+if cmd == "routing-add-rule":
+    rule_tag = get_arg(args, "--rule-tag")
+    target_tag = get_arg(args, "--target-tag")
+    network = get_arg(args, "--network")
+    log(f"XAPI_ADD_RULE:{{rule_tag}}->{{target_tag}}:{{network}}")
+    if not rule_tag or not target_tag or network != "tcp,udp":
+        sys.exit(1)
+    fail_once = os.environ.get("FAKE_XAPI_ADD_RULE_FAIL_ONCE_FILE", "")
+    if fail_once and Path(fail_once).exists():
+        Path(fail_once).unlink()
+        log("XAPI_ADD_RULE_FAIL_ONCE")
+        sys.exit(1)
+    silent_once = os.environ.get("FAKE_XAPI_ADD_RULE_SILENT_NOOP_ONCE_FILE", "")
+    if silent_once and Path(silent_once).exists():
+        Path(silent_once).unlink()
+        log("XAPI_ADD_RULE_SILENT_NOOP")
+        print('{{"ok":1}}')
+        sys.exit(0)
+    if os.environ.get("FAKE_XAPI_ADD_RULE_FAIL_PREFIX") and rule_tag.startswith(os.environ["FAKE_XAPI_ADD_RULE_FAIL_PREFIX"]):
+        log("XAPI_ADD_RULE_FAIL_PREFIX:" + rule_tag)
+        sys.exit(1)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    live_tags = {{o.get("tag") for o in state.get("outbounds", [])}}
+    if target_tag not in live_tags:
+        log("XAPI_ADD_RULE_MISSING_OUTBOUND:" + target_tag)
+        sys.exit(1)
+    state.setdefault("rules", []).append({{"rule_tag": rule_tag, "tag": target_tag}})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    print('{{"ok":1}}')
+    sys.exit(0)
+
+if cmd == "routing-remove-rule":
+    rule_tag = get_arg(args, "--rule-tag")
+    log("XAPI_RM_RULE:" + rule_tag)
+    if not rule_tag:
+        sys.exit(1)
+    fail_once = os.environ.get("FAKE_XAPI_RM_RULE_FAIL_ONCE_FILE", "")
+    if fail_once and Path(fail_once).exists():
+        Path(fail_once).unlink()
+        log("XAPI_RM_RULE_FAIL_ONCE")
+        sys.exit(1)
+    silent_once = os.environ.get("FAKE_XAPI_RM_RULE_SILENT_NOOP_ONCE_FILE", "")
+    if silent_once and Path(silent_once).exists():
+        Path(silent_once).unlink()
+        log("XAPI_RM_RULE_SILENT_NOOP")
+        print('{{"ok":1}}')
+        sys.exit(0)
+    if os.environ.get("FAKE_XAPI_RM_RULE_FAIL_PREFIX") and rule_tag.startswith(os.environ["FAKE_XAPI_RM_RULE_FAIL_PREFIX"]):
+        log("XAPI_RM_RULE_FAIL_PREFIX:" + rule_tag)
+        sys.exit(1)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["rules"] = [r for r in state.get("rules", []) if r.get("rule_tag") != rule_tag]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    print('{{"ok":1}}')
+    sys.exit(0)
+
 if cmd == "handler-remove-outbound":
-    tag = ""
-    for i, a in enumerate(args):
-        if a == "--tag" and i + 1 < len(args):
-            tag = args[i + 1]
+    tag = get_arg(args, "--tag")
     log("XAPI_RM:" + tag)
     if os.environ.get("FAKE_RM_FAIL_TAG") == tag:
         log("XAPI_RM_FAIL:" + tag)
@@ -796,8 +859,14 @@ hot_switch_single_node 10
             self.assertEqual(len(gen_ados), 1, log_lines)
             self.assertIn("XAPI_RM:proxy4", log_lines)
 
-            # Chained node #10 -> #20 added in dialer-first order (proxy20 before proxy10)
-            self.assertLess(log_lines.index("XRAY_ADO:proxy20"), log_lines.index("XRAY_ADO:proxy10"))
+            # P2-A: Chained node #10 -> #20 injected in a SINGLE batched dialer-first ado call
+            self.assertIn("XRAY_ADO:proxy20,proxy10", log_lines)
+            self.assertNotIn("XRAY_ADO:proxy20", log_lines)
+            self.assertNotIn("XRAY_ADO:proxy10", log_lines)
+            # P2-A: Normal hot switches NEVER invoke xray api adrules
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log_lines), log_lines)
+            self.assertTrue(any(l.startswith("XAPI_ADD_RULE:fss_default__g") for l in log_lines), log_lines)
+            self.assertTrue(any(l.startswith("XAPI_RM_RULE:fss_default") for l in log_lines), log_lines)
 
             # Final state & disk have ZERO orphaned proxy* outbounds and protect fss_ipv6_out + proxy90
             disk_tags = sorted(o["tag"] for o in final_conf["outbounds"])
@@ -811,11 +880,11 @@ hot_switch_single_node 10
             self.assertEqual(p10["streamSettings"]["sockopt"]["tcpKeepAliveIdle"], 60)
             self.assertEqual(p10["streamSettings"]["sockopt"]["tcpKeepAliveInterval"], 15)
 
-            # Verify routing rules order preserved
-            self.assertEqual(
-                [r.get("ruleTag", "api") for r in final_conf["routing"]["rules"]],
-                ["api", "fss_in_ipv6_exit", "fss_default"],
-            )
+            # Verify routing rules order preserved (api-in, fss_in_ipv6_exit, generation-tagged fss_default__g*)
+            rule_tags = [r.get("ruleTag", "api") for r in final_conf["routing"]["rules"]]
+            self.assertEqual(rule_tags[:2], ["api", "fss_in_ipv6_exit"])
+            self.assertRegex(rule_tags[2], r"^fss_default__g\d+(_\d+)?$")
+            self.assertEqual(len(rule_tags), 3)
             self.assertEqual(final_conf["routing"]["rules"][-1]["outboundTag"], "proxy10")
 
     def test_kernel26_tfo_negative_keepalive_ss2022_ignlist6_guard_ipset_fail_closed_gc_and_lock(self):
@@ -920,7 +989,7 @@ FSS_XRAY_HOT_SWITCH_SKIP_SOURCE=1 HOT_SWITCH_LOCK_FILE="{lock_file}" sh "{HOT_SW
             }
             hops = {"10": ["10", "20"]}
 
-            # Case 1: AddOutbound fails on 2nd hop (proxy10) -> must remove 1st hop (proxy20) & leave config untouched
+            # Case 1: Batched AddOutbound fails mid-batch on 2nd hop (proxy10) -> proxy20 was live & must be cleaned up
             ctx1 = self._run_hot_switch_harness(
                 root / "c1" if not (root / "c1").mkdir() else root / "c1",
                 initial,
@@ -930,16 +999,19 @@ FSS_XRAY_HOT_SWITCH_SKIP_SOURCE=1 HOT_SWITCH_LOCK_FILE="{lock_file}" sh "{HOT_SW
                 extra_env={"FAKE_ADO_FAIL_TAG": "proxy10"},
             )
             self.assertNotEqual(ctx1["res"].returncode, 0)
-            self.assertIn("XAPI_RM:proxy20", ctx1["xray_log"].read_text(encoding="utf-8").splitlines())
+            log1 = ctx1["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("XRAY_ADO:proxy20,proxy10", log1)
+            self.assertIn("XAPI_RM:proxy20", log1)
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log1), log1)
             s1 = json.loads(ctx1["xray_state"].read_text(encoding="utf-8"))
             self.assertEqual(sorted(o["tag"] for o in s1["outbounds"]), ["api", "proxy1"])
             c1_disk = json.loads(ctx1["xray_conf"].read_text(encoding="utf-8"))
             self.assertEqual(c1_disk["routing"]["rules"][-1]["outboundTag"], "proxy1")
 
-            # Case 2: adrules fails once -> trap restores previous.json, re-applies old routes, removes proxy10 & proxy20
+            # Case 2: xapi-tool routing-remove-rule fails once -> fast zero-gap rollback removes staged rule, 0 adrules calls
             c2_dir = root / "c2"
             c2_dir.mkdir()
-            fail_once = c2_dir / "adrules_fail_once"
+            fail_once = c2_dir / "rm_rule_fail_once"
             fail_once.write_text("1", encoding="utf-8")
             ctx2 = self._run_hot_switch_harness(
                 c2_dir,
@@ -947,20 +1019,21 @@ FSS_XRAY_HOT_SWITCH_SKIP_SOURCE=1 HOT_SWITCH_LOCK_FILE="{lock_file}" sh "{HOT_SW
                 nodes,
                 hops,
                 "hot_switch_single_node 10",
-                extra_env={"FAKE_ADRULES_FAIL_ONCE_FILE": str(fail_once)},
+                extra_env={"FAKE_XAPI_RM_RULE_FAIL_ONCE_FILE": str(fail_once)},
             )
             self.assertNotEqual(ctx2["res"].returncode, 0)
             log2 = ctx2["xray_log"].read_text(encoding="utf-8").splitlines()
-            self.assertIn("XRAY_ADRULES_FAIL_ONCE", log2)
+            self.assertIn("XAPI_RM_RULE_FAIL_ONCE", log2)
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log2), log2)
             self.assertIn("XAPI_RM:proxy10", log2)
             self.assertIn("XAPI_RM:proxy20", log2)
             s2 = json.loads(ctx2["xray_state"].read_text(encoding="utf-8"))
             self.assertEqual(sorted(o["tag"] for o in s2["outbounds"]), ["api", "proxy1"])
-            self.assertEqual(s2["rules"][-1]["tag"], "proxy1")
+            self.assertEqual(s2["rules"], [{"rule_tag": "", "tag": "api"}, {"rule_tag": "fss_default", "tag": "proxy1"}])
             c2_disk = json.loads(ctx2["xray_conf"].read_text(encoding="utf-8"))
             self.assertEqual(c2_disk["routing"]["rules"][-1]["outboundTag"], "proxy1")
 
-            # Case 3: Post-adrules readback mismatch -> rolls back previous.json, re-applies old routes, removes added outbounds
+            # Case 3: Post-switch readback mismatch -> fast zero-gap rollback re-adds old rule BEFORE removing new rule (0 adrules)
             c3_dir = root / "c3"
             c3_dir.mkdir()
             rb_mismatch = c3_dir / "rb_mismatch"
@@ -974,9 +1047,14 @@ FSS_XRAY_HOT_SWITCH_SKIP_SOURCE=1 HOT_SWITCH_LOCK_FILE="{lock_file}" sh "{HOT_SW
                 extra_env={"FAKE_READBACK_MISMATCH_ONCE_FILE": str(rb_mismatch)},
             )
             self.assertNotEqual(ctx3["res"].returncode, 0)
+            log3 = ctx3["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log3), log3)
+            readd_idx = next(i for i, l in enumerate(log3) if l == "XAPI_ADD_RULE:fss_default->proxy1:tcp,udp")
+            rm_new_idx = next(i for i, l in enumerate(log3) if l.startswith("XAPI_RM_RULE:fss_default__g"))
+            self.assertLess(readd_idx, rm_new_idx, log3)
             s3 = json.loads(ctx3["xray_state"].read_text(encoding="utf-8"))
             self.assertEqual(sorted(o["tag"] for o in s3["outbounds"]), ["api", "proxy1"])
-            self.assertEqual(s3["rules"][-1]["tag"], "proxy1")
+            self.assertEqual(s3["rules"], [{"rule_tag": "", "tag": "api"}, {"rule_tag": "fss_default", "tag": "proxy1"}])
 
             # Case 4: Live routing drift detected at preflight -> aborts before any ADO or disk write
             c4_dir = root / "c4"
@@ -1043,16 +1121,162 @@ hot_switch_single_node 10
             ctx = self._run_hot_switch_harness(root, initial, nodes, hops, switch_cmds)
             self.assertEqual(ctx["res"].returncode, 0, ctx["res"].stdout + ctx["res"].stderr)
 
+            log_lines = ctx["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log_lines), log_lines)
+
             final_conf = json.loads(ctx["xray_conf"].read_text(encoding="utf-8"))
             final_state = json.loads(ctx["xray_state"].read_text(encoding="utf-8"))
             expected_tags = ["api", "fss_ipv6_out", "proxy21", "proxy22", "proxy90", "proxy91"]
             self.assertEqual(sorted(o["tag"] for o in final_conf["outbounds"]), expected_tags)
             self.assertEqual(sorted(o["tag"] for o in final_state["outbounds"]), expected_tags)
-            self.assertEqual(
-                [r.get("ruleTag", "api") for r in final_conf["routing"]["rules"]],
-                ["api", "fss_in_ipv6_exit", "fss_default"],
-            )
+            rule_tags = [r.get("ruleTag", "api") for r in final_conf["routing"]["rules"]]
+            self.assertEqual(rule_tags[:2], ["api", "fss_in_ipv6_exit"])
+            self.assertRegex(rule_tags[2], r"^fss_default__g\d+(_\d+)?$")
+            self.assertEqual(len(rule_tags), 3)
             self.assertEqual(final_conf["routing"]["rules"][-1]["outboundTag"], "proxy22")
+
+            # Verify can_reuse_wan_xray_config() accepts generation-tagged fss_default__g* on a non-chained config
+            non_chain_conf = root / "non_chain_gen_rule.json"
+            single_conf = json.loads(ctx["xray_conf"].read_text(encoding="utf-8"))
+            single_conf["outbounds"] = [
+                make_outbound("vless", "203.0.113.22", 462, "proxy22"),
+                {"tag": "api", "protocol": "freedom", "settings": {}},
+            ]
+            single_conf["routing"]["rules"] = [
+                {"type": "field", "inboundTag": ["api-in"], "outboundTag": "api"},
+                {"type": "field", "ruleTag": rule_tags[2], "network": "tcp,udp", "outboundTag": "proxy22"},
+            ]
+            non_chain_conf.write_text(json.dumps(single_conf), encoding="utf-8")
+            reuse_fn = extract_fns(SSCONFIG_PATH, "can_reuse_wan_xray_config")
+            reuse_res = run_sh(
+                f"""
+run() {{ "$@"; }}
+{reuse_fn}
+WAN_ACTION=1
+ssconf_basic_node=22
+ss_basic_mode=2
+ss_basic_type=4
+ss_basic_xray_node_hot_switch=1
+can_reuse_wan_xray_config "{non_chain_conf}" 22
+"""
+            )
+            self.assertEqual(reuse_res.returncode, 0, reuse_res.stdout + reuse_res.stderr)
+
+    def test_p2a_xapi_routing_silent_noop_adrules_fallback_and_noop_shortcut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ob1 = make_outbound("vless", "203.0.113.1", 443, "proxy1")
+            ob1["streamSettings"]["sockopt"]["tcpKeepAliveIdle"] = 60
+            ob1["streamSettings"]["sockopt"]["tcpKeepAliveInterval"] = 15
+            initial = make_initial_runtime_conf("proxy1", ob1)
+            ob10 = make_outbound("vless", "203.0.113.10", 443, "proxy10")
+            ob20 = make_outbound("trojan", "198.51.100.20", 443, "proxy20")
+            nodes = {
+                "1": {"type": "4", "outbound": ob1},
+                "10": {"type": "4", "outbound": ob10},
+                "20": {"type": "5", "outbound": ob20},
+            }
+            hops = {"10": ["10", "20"]}
+
+            # 1. No-op shortcut: re-applying identical active node skips ado and all routing writes
+            c_noop = root / "noop"
+            c_noop.mkdir()
+            ctx_noop = self._run_hot_switch_harness(c_noop, initial, nodes, {}, "hot_switch_single_node 1")
+            self.assertEqual(ctx_noop["res"].returncode, 0, ctx_noop["res"].stdout + ctx_noop["res"].stderr)
+            self.assertFalse(ctx_noop["xray_log"].exists())
+
+            # 2. routing-add-rule silent no-op (rc=0 without mutating Xray) -> caught by readback, fast rollback, 0 adrules
+            c_add_noop = root / "add_noop"
+            c_add_noop.mkdir()
+            add_noop_flag = c_add_noop / "add_noop"
+            add_noop_flag.write_text("1", encoding="utf-8")
+            ctx_add = self._run_hot_switch_harness(
+                c_add_noop,
+                initial,
+                nodes,
+                hops,
+                "hot_switch_single_node 10",
+                extra_env={"FAKE_XAPI_ADD_RULE_SILENT_NOOP_ONCE_FILE": str(add_noop_flag)},
+            )
+            self.assertNotEqual(ctx_add["res"].returncode, 0)
+            log_add = ctx_add["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("XAPI_ADD_RULE_SILENT_NOOP", log_add)
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log_add), log_add)
+            self.assertIn("XAPI_RM:proxy10", log_add)
+            self.assertIn("XAPI_RM:proxy20", log_add)
+            s_add = json.loads(ctx_add["xray_state"].read_text(encoding="utf-8"))
+            self.assertEqual(sorted(o["tag"] for o in s_add["outbounds"]), ["api", "proxy1"])
+            self.assertEqual(s_add["rules"], [{"rule_tag": "", "tag": "api"}, {"rule_tag": "fss_default", "tag": "proxy1"}])
+
+            # 3. routing-remove-rule silent no-op (rc=0 leaving both old & new rules) -> readback catches & xapi removes new rule
+            c_rm_noop = root / "rm_noop"
+            c_rm_noop.mkdir()
+            rm_noop_flag = c_rm_noop / "rm_noop"
+            rm_noop_flag.write_text("1", encoding="utf-8")
+            ctx_rm = self._run_hot_switch_harness(
+                c_rm_noop,
+                initial,
+                nodes,
+                hops,
+                "hot_switch_single_node 10",
+                extra_env={"FAKE_XAPI_RM_RULE_SILENT_NOOP_ONCE_FILE": str(rm_noop_flag)},
+            )
+            self.assertNotEqual(ctx_rm["res"].returncode, 0)
+            log_rm = ctx_rm["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("XAPI_RM_RULE_SILENT_NOOP", log_rm)
+            self.assertFalse(any(l.startswith("XRAY_ADRULES:") for l in log_rm), log_rm)
+            self.assertTrue(any(l.startswith("XAPI_RM_RULE:fss_default__g") for l in log_rm), log_rm)
+            s_rm = json.loads(ctx_rm["xray_state"].read_text(encoding="utf-8"))
+            self.assertEqual(sorted(o["tag"] for o in s_rm["outbounds"]), ["api", "proxy1"])
+            self.assertEqual(s_rm["rules"], [{"rule_tag": "", "tag": "api"}, {"rule_tag": "fss_default", "tag": "proxy1"}])
+
+            # 4. xapi-tool rollback itself fails -> escalates to xray api adrules ultimate fallback and cleans outbounds
+            c_fb = root / "adrules_fallback"
+            c_fb.mkdir()
+            fb_rm_fail = c_fb / "rm_fail"
+            fb_rm_fail.write_text("1", encoding="utf-8")
+            ctx_fb = self._run_hot_switch_harness(
+                c_fb,
+                initial,
+                nodes,
+                hops,
+                "hot_switch_single_node 10",
+                extra_env={
+                    "FAKE_XAPI_RM_RULE_FAIL_ONCE_FILE": str(fb_rm_fail),
+                    "FAKE_XAPI_RM_RULE_FAIL_PREFIX": "fss_default__g",
+                },
+            )
+            self.assertNotEqual(ctx_fb["res"].returncode, 0)
+            log_fb = ctx_fb["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(l.startswith("XRAY_ADRULES:") for l in log_fb), log_fb)
+            self.assertIn("XAPI_RM:proxy10", log_fb)
+            self.assertIn("XAPI_RM:proxy20", log_fb)
+            s_fb = json.loads(ctx_fb["xray_state"].read_text(encoding="utf-8"))
+            self.assertEqual(sorted(o["tag"] for o in s_fb["outbounds"]), ["api", "proxy1"])
+            self.assertEqual(s_fb["rules"], [{"rule_tag": "", "tag": "api"}, {"rule_tag": "fss_default", "tag": "proxy1"}])
+
+            # 5. Double rollback failure (both xapi-tool rollback and adrules fail) -> Fail-Closed keeps live outbounds intact
+            c_dbl = root / "double_rollback_fail"
+            c_dbl.mkdir()
+            dbl_rb = c_dbl / "rb_mismatch"
+            dbl_rb.write_text("1", encoding="utf-8")
+            ctx_dbl = self._run_hot_switch_harness(
+                c_dbl,
+                initial,
+                nodes,
+                hops,
+                "hot_switch_single_node 10",
+                extra_env={
+                    "FAKE_READBACK_MISMATCH_ONCE_FILE": str(dbl_rb),
+                    "FAKE_XAPI_RM_RULE_FAIL_PREFIX": "fss_default__g",
+                    "FAKE_ADRULES_FAIL": "1",
+                },
+            )
+            self.assertNotEqual(ctx_dbl["res"].returncode, 0)
+            log_dbl = ctx_dbl["xray_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("XRAY_ADRULES_FAIL", log_dbl)
+            self.assertNotIn("XAPI_RM:proxy10", log_dbl)
+            self.assertNotIn("XAPI_RM:proxy20", log_dbl)
 
 
 class ReloadNodeOnlyP1IntegrationTests(unittest.TestCase):
@@ -1332,6 +1556,39 @@ ss_basic_mode=7
             db_ss={"ss_basic_mode": "2", "ssconf_basic_node": "5"},
         )
         self.assertEqual(res_tfo["action"], "start")
+
+    def test_p2a_frontend_fast_action_log_delay(self):
+        asp_path = ROOT / "fancyss/webs/Module_shadowsocks.asp"
+        text = asp_path.read_text(encoding="utf-8-sig")
+        start = text.index("function get_backend_action_profile(")
+        end = text.index("function schedule_realtime_log_start(", start)
+        snippet = text[start:end]
+        node_script = (
+            snippet
+            + """
+const out = {
+    reload_node: get_backend_action_profile("ss_config.sh", undefined, "reload_node"),
+    shunt_hot: get_backend_action_profile("ss_config.sh", undefined, "start_shunt_hot"),
+    save_only: get_backend_action_profile("ss_config.sh", undefined, "save_only"),
+    full_start: get_backend_action_profile("ss_config.sh", undefined, "start"),
+    legacy_two_arg: get_backend_action_profile("ss_config.sh"),
+    conf_backup: get_backend_action_profile("ss_conf.sh"),
+    flag_silent: get_backend_action_profile("ss_config.sh", "1", "reload_node"),
+    should_rt: should_use_realtime_log("ss_config.sh", undefined, "reload_node"),
+};
+process.stdout.write(JSON.stringify(out));
+"""
+        )
+        res = subprocess.run(["node", "-e", node_script], text=True, capture_output=True, check=True, timeout=15)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["reload_node"], {"logMode": "realtime", "logDelay": 300})
+        self.assertEqual(out["shunt_hot"], {"logMode": "realtime", "logDelay": 300})
+        self.assertEqual(out["save_only"], {"logMode": "realtime", "logDelay": 300})
+        self.assertEqual(out["full_start"], {"logMode": "realtime", "logDelay": 1500})
+        self.assertEqual(out["legacy_two_arg"], {"logMode": "realtime", "logDelay": 1500})
+        self.assertEqual(out["conf_backup"], {"logMode": "realtime", "logDelay": 1800})
+        self.assertEqual(out["flag_silent"], {"logMode": "none", "logDelay": 1500})
+        self.assertTrue(out["should_rt"])
 
 
 if __name__ == "__main__":
